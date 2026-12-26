@@ -1,0 +1,3 @@
+wa.cmnexo.com {
+    reverse_proxy wa_bridge:3000
+}
