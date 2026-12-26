@@ -1,43 +1,33 @@
-const fs   = require('fs');
-const path = require('path');
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import express from 'express';
+import cors from 'cors';
+import qrcode from 'qrcode';
+import pino from 'pino';
+import makeWASocket, {
+  useMultiFileAuthState,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
+  Browsers,
+  jidNormalizedUser
+} from '@whiskeysockets/baileys';
 
-// ── Auto-parche para whatsapp-web.js: INTRO_IMG_SELECTOR ────────────────────────────────
-// WhatsApp Web modernizó su DOM y eliminó el selector 'intro-md-beta-logo-dark'.
-// Sin este parche, 'waitForSelector' queda esperando indefinidamente y NUNCA dispara
-// el evento 'ready', dejando el bot sordo a los mensajes entrantes.
-try {
-  const clientPath = require.resolve('whatsapp-web.js/src/Client.js');
-  if (fs.existsSync(clientPath)) {
-    let content = fs.readFileSync(clientPath, 'utf8');
-    if (!content.includes('div[role="textbox"]')) {
-      content = content.replace(
-        /const INTRO_IMG_SELECTOR = [^;]+;/,
-        `const INTRO_IMG_SELECTOR = 'div[role="textbox"], [data-icon="chat"], #side, [data-testid="chat-list"], [data-testid="intro-title"], header';`
-      );
-      fs.writeFileSync(clientPath, content, 'utf8');
-      console.log('✅ [patch] whatsapp-web.js INTRO_IMG_SELECTOR parcheado exitosamente');
-    }
-  }
-} catch(e) {
-  console.warn('⚠️ [patch] Error verificando parche en Client.js:', e.message);
-}
+const __filename = fileURLToPath(import.meta.url);
+const __dirname  = path.dirname(__filename);
 
-const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
-const qrcode  = require('qrcode');
-const express = require('express');
-const cors    = require('cors');
-
-// ── Manejadores globales de errores para evitar caídas del proceso Node en Railway ─────
+// ── Manejadores globales para evitar caídas del proceso Node en Railway ──────────────────
 process.on('uncaughtException', (err) => {
-  console.error('[CRITICAL] Excepción no capturada en Node:', err.stack || err.message || err);
+  console.error('[CRITICAL] Excepción no capturada:', err?.stack || err?.message || err);
 });
 
-process.on('unhandledRejection', (reason, promise) => {
+process.on('unhandledRejection', (reason) => {
   const errMsg = reason && (reason.stack || reason.message) ? (reason.stack || reason.message) : reason;
   console.error('[CRITICAL] Promesa rechazada no manejada:', errMsg);
 });
 
-const app     = express();
+const app = express();
 app.use(cors());
 app.use(express.json({ limit: '30mb' }));
 app.use(express.urlencoded({ extended: true, limit: '30mb' }));
@@ -46,143 +36,48 @@ const PORT      = process.env.PORT      || 3000;
 const API_URL   = process.env.API_URL   || 'https://cmnexo.com/api';
 const STORE_URL = process.env.STORE_URL || 'https://cmnexo.com';
 
-console.log('=== CMNexo WA Bridge v1.3.1 (Railway Volume & Memory Optimized) ===');
+// Usa el mismo DATA_DIR del volumen persistente de Railway
+const DATA_DIR    = process.env.DATA_DIR || path.join(__dirname, '.wwebjs_auth');
+const BAILEYS_DIR = path.join(DATA_DIR, 'baileys');
+if (!fs.existsSync(DATA_DIR))    fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!fs.existsSync(BAILEYS_DIR)) fs.mkdirSync(BAILEYS_DIR, { recursive: true });
 
-/**
- * Normaliza un número de teléfono a formato internacional sin + ni espacios.
- * Soporta números colombianos (10 dígitos que empiezan con 3 → agrega 57).
- * Ejemplo: "3001234567" → "573001234567"
- *          "+57 300 123 4567" → "573001234567"
- *          "573001234567" → "573001234567"
- */
-function normalizePhone(raw) {
-  let n = String(raw).replace(/[^0-9]/g, '');
-  if (n.startsWith('0') && n.length >= 10) n = '57' + n.substring(1); // marcación nacional
-  if (n.length === 10 && n.startsWith('3'))  n = '57' + n;            // móvil colombiano
-  return n;
-}
+const silentLogger = pino({ level: process.env.BAILEYS_LOG_LEVEL || 'silent' });
 
+console.log('=== CMNexo WA Bridge v2.0.0 (Baileys v7 — Sin Chromium, Ultra Estable) ===');
+
+// ── Estado global en memoria ─────────────────────────────────────────────────────────────
+// sessions[id] = { sock, status, phone, baseId, reconnectAttempts, reconnectTimer, syncTimer }
 const sessions = {};
+const startingSessions = new Set();
+const manuallyDisconnected = new Set();
 let isShuttingDown = false;
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, '.wwebjs_auth');
-if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
-/**
- * Limpieza intensiva de cachés no esenciales de Chromium (Cache, Code Cache, GPUCache, Crashpad)
- * para evitar que el volumen persistente de Railway (500MB) se sature al 90%-100%.
- * PRESERVA: IndexedDB y Local Storage (donde residen las credenciales y tokens de WhatsApp).
- */
-function cleanChromiumCache(sessionId) {
-  const authDir = path.join(DATA_DIR, `session-${sessionId}`);
-  if (!fs.existsSync(authDir)) return;
+// Caché de versión del protocolo WhatsApp Web (se actualiza cada 6 horas)
+let cachedWaVersion = null;
+let cachedWaVersionAt = 0;
 
-  const cacheDirNames = [
-    'Cache',
-    'Code Cache',
-    'GPUCache',
-    'DawnWebGPUCache',
-    'Crashpad',
-    'BrowserMetrics',
-    'GrShaderCache',
-    'ShaderCache',
-    'CacheStorage',
-    'ScriptCache',
-    'blob_storage',
-    'File System',
-    'optimization_guide_hint_cache_store',
-    'Shared Dictionary'
-  ];
-
+async function getWaVersion() {
+  const SIX_HOURS = 6 * 60 * 60 * 1000;
+  if (cachedWaVersion && (Date.now() - cachedWaVersionAt) < SIX_HOURS) {
+    return cachedWaVersion;
+  }
   try {
-    function walkAndPrune(dir, depth = 0) {
-      if (depth > 5 || !fs.existsSync(dir)) return;
-      const items = fs.readdirSync(dir, { withFileTypes: true });
-      for (const item of items) {
-        const fullPath = path.join(dir, item.name);
-        if (item.isDirectory()) {
-          if (cacheDirNames.includes(item.name)) {
-            try {
-              fs.rmSync(fullPath, { recursive: true, force: true });
-              console.log(`[${sessionId}] 🧹 Caché eliminada para liberar disco: ${item.name}`);
-            } catch(e) {}
-          } else {
-            walkAndPrune(fullPath, depth + 1);
-          }
-        } else if (item.name.endsWith('.dmp') || item.name.endsWith('.tmp') || item.name === 'debug.log') {
-          try {
-            fs.unlinkSync(fullPath);
-          } catch(e) {}
-        }
-      }
-    }
-    walkAndPrune(authDir);
-  } catch(e) {
-    console.warn(`[${sessionId}] Advertencia limpiando caché Chromium:`, e.message);
+    const { version, isLatest } = await fetchLatestBaileysVersion();
+    cachedWaVersion = version;
+    cachedWaVersionAt = Date.now();
+    console.log(`[baileys] Versión WA protocol: v${version.join('.')} (isLatest=${isLatest})`);
+    return version;
+  } catch (e) {
+    console.warn(`[baileys] No se pudo consultar última versión WA (${e.message}), usando fallback`);
+    return cachedWaVersion || [2, 3000, 1020000000];
   }
 }
 
-function cleanAllCaches() {
-  try {
-    if (!fs.existsSync(DATA_DIR)) return;
-    const entries = fs.readdirSync(DATA_DIR, { withFileTypes: true });
-    for (const ent of entries) {
-      if (ent.isDirectory() && ent.name.startsWith('session-')) {
-        const id = ent.name.replace('session-', '');
-        const authDir = path.join(DATA_DIR, ent.name);
-        // Si la carpeta quedó marcada como inválida o es huérfana (sin session_*.json y no activa en memoria)
-        const sesPath = path.join(DATA_DIR, `session_${id}.json`);
-        const isInvalid = fs.existsSync(path.join(authDir, '.invalidated'));
-        if (isInvalid || (!fs.existsSync(sesPath) && !sessions[id])) {
-          try {
-            fs.rmSync(authDir, { recursive: true, force: true });
-            console.log(`[cleanAllCaches] 🗑️ Carpeta huérfana/inválida eliminada: ${ent.name}`);
-            continue;
-          } catch(e) {}
-        }
-        cleanChromiumCache(id);
-      }
-    }
-  } catch(e) {
-    console.warn('[cleanAllCaches] Error liberando espacio:', e.message);
-  }
-}
-
-/**
- * Elimina bloqueos residuales de Chromium (SingletonLock, etc.)
- * y limpia cachés pesadas que quedan tras caídas o reinicios de contenedor.
- */
-function removeChromiumLocks(sessionId) {
-  cleanChromiumCache(sessionId);
-  const authDir = path.join(DATA_DIR, `session-${sessionId}`);
-  if (!fs.existsSync(authDir)) return;
-  const lockFiles = ['SingletonLock', 'SingletonSocket', 'SingletonCookie', 'parent.lock'];
-  try {
-    function walkAndClean(dir, depth = 0) {
-      if (depth > 4 || !fs.existsSync(dir)) return;
-      const items = fs.readdirSync(dir, { withFileTypes: true });
-      for (const item of items) {
-        const p = path.join(dir, item.name);
-        if (item.isDirectory()) {
-          walkAndClean(p, depth + 1);
-        } else if (lockFiles.includes(item.name)) {
-          try {
-            fs.unlinkSync(p);
-            console.log(`[${sessionId}] 🔓 Bloqueo Chromium eliminado: ${item.name}`);
-          } catch(e) {}
-        }
-      }
-    }
-    walkAndClean(authDir);
-  } catch(e) {
-    console.warn(`[${sessionId}] Advertencia limpiando locks:`, e.message);
-  }
-}
-
-// Mapa chatId real por teléfono normalizado: { restauranteId: { phone10: fullChatId } }
-// Permite enviar notificaciones al chatId correcto aunque sea @lid u otro formato
+// Mapa chatId real por teléfono normalizado: { idOrBaseId: { phoneNorm: fullJid } }
 const chatIdMap = {};
 
-// Store de actividad reciente por restaurante (últimos 50 mensajes en memoria)
+// Store de actividad reciente por restaurante (últimos 50 eventos)
 const activityStore = {};
 function logActivity(restauranteId, entry) {
   if (!activityStore[restauranteId]) activityStore[restauranteId] = [];
@@ -190,81 +85,253 @@ function logActivity(restauranteId, entry) {
   if (activityStore[restauranteId].length > 50) activityStore[restauranteId].pop();
 }
 
-// Caché de configuración de restaurante { [restauranteId]: 'String' }
-const restaurantNames = {};
-const restaurantSlugs = {};
-const restaurantLinkPrefs = {};
-const restaurantSchedules = {};
-const restaurantClosedMsgs = {};
-const restaurantWelcomeMsgs = {};
+// Store ligero en memoria para Inbox, contactos y lista de difusión de Estados
+const chatStore   = {}; // { sid: Map<jid, { id, name, unread, timestamp, isGroup }> }
+const msgStore    = {}; // { sid: Map<jid, Array<{ id, body, fromMe, timestamp, type }>> }
+const contactJids = {}; // { sid: Set<jid> }
+
+function ensureStores(sid) {
+  if (!chatStore[sid])   chatStore[sid]   = new Map();
+  if (!msgStore[sid])    msgStore[sid]    = new Map();
+  if (!contactJids[sid]) contactJids[sid] = new Set();
+}
+
+function recordChat(sid, jid, data = {}) {
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us') || jid.endsWith('@newsletter')) return;
+  ensureStores(sid);
+  const existing = chatStore[sid].get(jid) || {
+    id: jid,
+    name: jid.split('@')[0],
+    unread: 0,
+    timestamp: Math.floor(Date.now() / 1000),
+    isGroup: false
+  };
+  chatStore[sid].set(jid, {
+    ...existing,
+    ...data,
+    id: jid,
+    name: data.name || existing.name || jid.split('@')[0],
+    timestamp: data.timestamp || existing.timestamp || Math.floor(Date.now() / 1000)
+  });
+  if (jid.endsWith('@s.whatsapp.net')) {
+    contactJids[sid].add(jid);
+    if (contactJids[sid].size > 500) {
+      const first = contactJids[sid].values().next().value;
+      contactJids[sid].delete(first);
+    }
+  }
+  if (chatStore[sid].size > 200) {
+    const oldestKey = chatStore[sid].keys().next().value;
+    chatStore[sid].delete(oldestKey);
+  }
+}
+
+function recordMessage(sid, jid, entry) {
+  if (!jid || jid === 'status@broadcast' || jid.endsWith('@g.us')) return;
+  ensureStores(sid);
+  let list = msgStore[sid].get(jid);
+  if (!list) {
+    list = [];
+    msgStore[sid].set(jid, list);
+  }
+  if (entry.id && list.some(m => m.id === entry.id)) return;
+  list.push(entry);
+  if (list.length > 40) list.shift();
+  if (msgStore[sid].size > 200) {
+    const oldestKey = msgStore[sid].keys().next().value;
+    msgStore[sid].delete(oldestKey);
+  }
+}
+
+// Caché de configuración de restaurante
+const restaurantNames         = {};
+const restaurantSlugs         = {};
+const restaurantLinkPrefs     = {};
+const restaurantSchedules     = {};
+const restaurantClosedMsgs    = {};
+const restaurantWelcomeMsgs   = {};
 const restaurantDeliveryTimes = {};
 
-// Watchdog: timestamp del último mensaje recibido por sesión
-const lastMsgTs = {};
-// Watchdog timers por sesión
-const watchdogTimers = {};
+// ── Utilidades de teléfonos y JIDs ───────────────────────────────────────────────────────
+function getBaseId(restauranteId) {
+  return restauranteId.includes('_')
+    ? restauranteId.substring(0, restauranteId.lastIndexOf('_'))
+    : restauranteId;
+}
 
-// Limpieza profunda de sesión (borrado físico de archivos y carpetas)
-async function clearSessionData(id) {
-  console.log(`[${id}] Iniciando limpieza profunda de sesión...`);
-  
-  // 1. Destruir cliente si existe en memoria
-  const client = sessions[id];
+function normalizePhone(raw) {
+  let n = String(raw || '').replace(/[^0-9]/g, '');
+  if (n.startsWith('0') && n.length >= 10) n = '57' + n.substring(1); // marcación nacional CO
+  if (n.length === 10 && n.startsWith('3'))  n = '57' + n;            // móvil colombiano
+  return n;
+}
+
+function toBaileysJid(rawIdOrPhone) {
+  if (!rawIdOrPhone) return null;
+  const s = String(rawIdOrPhone).trim();
+  if (s.endsWith('@c.us')) return s.replace(/@c\.us$/, '@s.whatsapp.net');
+  if (s.includes('@')) return s; // @s.whatsapp.net, @lid, @g.us, status@broadcast
+  const phone = normalizePhone(s);
+  return phone ? `${phone}@s.whatsapp.net` : null;
+}
+
+function extractMessageText(message) {
+  if (!message) return '';
+  // Desenvolver mensajes efímeros o viewOnce si vienen anidados
+  const inner =
+    message.ephemeralMessage?.message ||
+    message.viewOnceMessage?.message ||
+    message.viewOnceMessageV2?.message ||
+    message.documentWithCaptionMessage?.message ||
+    message;
+
+  const raw =
+    inner.conversation ||
+    inner.extendedTextMessage?.text ||
+    inner.imageMessage?.caption ||
+    inner.videoMessage?.caption ||
+    inner.documentMessage?.caption ||
+    inner.buttonsResponseMessage?.selectedDisplayText ||
+    inner.listResponseMessage?.title ||
+    inner.templateButtonReplyMessage?.selectedDisplayText ||
+    '';
+
+  return String(raw).replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '').trim();
+}
+
+function getMessageType(message) {
+  if (!message) return 'unknown';
+  const inner =
+    message.ephemeralMessage?.message ||
+    message.viewOnceMessage?.message ||
+    message.viewOnceMessageV2?.message ||
+    message;
+  if (inner.conversation || inner.extendedTextMessage) return 'chat';
+  if (inner.imageMessage) return 'image';
+  if (inner.videoMessage) return 'video';
+  if (inner.audioMessage) return 'audio';
+  if (inner.stickerMessage) return 'sticker';
+  if (inner.documentMessage) return 'document';
+  if (inner.locationMessage) return 'location';
+  if (inner.contactMessage) return 'vcard';
+  if (inner.protocolMessage || inner.senderKeyDistributionMessage || inner.reactionMessage) return 'system';
+  return 'other';
+}
+
+// ── Limpieza de residuos de Chromium legacy en el volumen de Railway ─────────────────────
+function cleanLegacyChromiumDirs() {
+  try {
+    if (!fs.existsSync(DATA_DIR)) return;
+    const entries = fs.readdirSync(DATA_DIR, { withFileTypes: true });
+    for (const ent of entries) {
+      if (ent.isDirectory() && ent.name.startsWith('session-')) {
+        const full = path.join(DATA_DIR, ent.name);
+        try {
+          fs.rmSync(full, { recursive: true, force: true });
+          console.log(`[cleanup] 🗑️ Carpeta legacy Chromium eliminada: ${ent.name}`);
+        } catch (e) {}
+      }
+    }
+  } catch (e) {
+    console.warn('[cleanup] Aviso limpiando carpetas legacy:', e.message);
+  }
+}
+
+function cleanOrphanBaileysDirs() {
+  try {
+    if (!fs.existsSync(BAILEYS_DIR)) return;
+    const entries = fs.readdirSync(BAILEYS_DIR, { withFileTypes: true });
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const id = ent.name;
+      const sesPath = path.join(DATA_DIR, `session_${id}.json`);
+      if (!fs.existsSync(sesPath) && !sessions[id] && !startingSessions.has(id)) {
+        try {
+          fs.rmSync(path.join(BAILEYS_DIR, id), { recursive: true, force: true });
+          console.log(`[cleanup] 🗑️ Sesión Baileys huérfana eliminada: ${id}`);
+        } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
+
+// ── Gestión de flags de desconexión manual ───────────────────────────────────────────────
+function markManuallyDisconnected(id) {
+  manuallyDisconnected.add(id);
+  try { fs.writeFileSync(path.join(DATA_DIR, `disconnected_${id}`), '1'); } catch (e) {}
+}
+
+function clearManuallyDisconnected(id) {
+  manuallyDisconnected.delete(id);
+  try {
+    const f = path.join(DATA_DIR, `disconnected_${id}`);
+    if (fs.existsSync(f)) fs.unlinkSync(f);
+  } catch (e) {}
+}
+
+// Al iniciar: restaurar flags de desconexión manual desde disco
+try {
+  fs.readdirSync(DATA_DIR).filter(f => f.startsWith('disconnected_')).forEach(f => {
+    const id = f.replace('disconnected_', '');
+    manuallyDisconnected.add(id);
+    console.log(`[startup] Restaurando desconexión manual: ${id}`);
+  });
+} catch (e) {}
+
+// ── Limpieza profunda de una sesión ──────────────────────────────────────────────────────
+async function clearSessionData(id, doLogout = true) {
+  console.log(`[${id}] Iniciando limpieza de sesión...`);
+  const existing = sessions[id];
   delete sessions[id];
-  if (client) {
-    try { await client.logout(); } catch(e) {}
-    try { await client.destroy(); } catch(e) {}
-  }
-  if (Object.keys(sessions).length === 0) {
-    try {
-      const { exec } = require('child_process');
-      exec('pkill -f chromium || true');
-    } catch(e) {}
-  }
-  if (global.gc) {
-    try { global.gc(); } catch(e) {}
-  }
+  startingSessions.delete(id);
 
-  // 2. Esperar a que Chromium libere los bloqueos de archivos
-  await new Promise(r => setTimeout(r, 4000));
-
-  // 3. Borrar archivos de estado y QR
-  [
-    path.join(DATA_DIR, `session_${id}.json`),
-    path.join(DATA_DIR, `qr_${id}.json`),
-  ].forEach(f => { try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch(e) {} });
-
-  // 4. Borrar carpeta LocalAuth con hasta 8 reintentos intensivos
-  const authDir = path.join(DATA_DIR, `session-${id}`);
-  for (let i = 0; i < 8; i++) {
-    if (!fs.existsSync(authDir)) { console.log(`[${id}] ✅ Carpeta auth borrada físicamente`); return true; }
-    try {
-      fs.rmSync(authDir, { recursive: true, force: true });
-      console.log(`[${id}] Carpeta auth eliminada en intento ${i+1}`);
-      return true;
-    } catch(e) {
-      console.warn(`[${id}] Intento ${i+1}/8 fallido (archivo en uso) — esperando 2.5s...`);
-      if (i < 7) await new Promise(r => setTimeout(r, 2500));
+  if (existing) {
+    if (existing.reconnectTimer) clearTimeout(existing.reconnectTimer);
+    if (existing.syncTimer) clearInterval(existing.syncTimer);
+    if (existing.sock) {
+      try {
+        existing.sock.ev.removeAllListeners();
+      } catch (e) {}
+      if (doLogout && existing.status === 'connected') {
+        try {
+          await Promise.race([
+            existing.sock.logout(),
+            new Promise(r => setTimeout(r, 3000))
+          ]);
+        } catch (e) {}
+      }
+      try {
+        existing.sock.end(new Error('Session cleared'));
+      } catch (e) {}
     }
   }
 
-  // 5. Si persiste, marcar como inválida para que el constructor de Client la ignore o re-intente
-  if (fs.existsSync(authDir)) {
-    try { 
-      fs.writeFileSync(path.join(authDir, '.invalidated'), '1');
-      console.warn(`[${id}] ⚠️ Carpeta persistente marcada como inválida`);
-    } catch(e) {}
+  // Borrar archivos de estado y QR
+  [
+    path.join(DATA_DIR, `session_${id}.json`),
+    path.join(DATA_DIR, `qr_${id}.json`),
+  ].forEach(f => { try { if (fs.existsSync(f)) fs.unlinkSync(f); } catch (e) {} });
+
+  // Borrar carpeta de credenciales Baileys
+  const authDir = path.join(BAILEYS_DIR, id);
+  try {
+    if (fs.existsSync(authDir)) {
+      fs.rmSync(authDir, { recursive: true, force: true });
+      console.log(`[${id}] ✅ Credenciales Baileys eliminadas`);
+    }
+  } catch (e) {
+    console.warn(`[${id}] Error eliminando carpeta Baileys:`, e.message);
   }
-  return false;
+
+  delete activityStore[id];
+  delete chatStore[id];
+  delete msgStore[id];
+  delete contactJids[id];
 }
 
-/**
- * Sincroniza datos del restaurante desde la API (nombre, horarios, mensajes, etc.)
- * Se llama al conectar WhatsApp, cada 15 min, y también vía POST /sync para aplicar
- * cambios del panel de admin de forma inmediata.
- */
+// ── Sincronización de datos del restaurante desde API CMNexo ─────────────────────────────
 function syncRestaurantData(restauranteId, baseId, retries = 3) {
-  fetch(`${API_URL}/tienda?r=${baseId}`)
+  fetch(`${API_URL}/tienda?r=${baseId}`, { signal: AbortSignal.timeout(10000) })
     .then(r => r.json())
     .then(data => {
       if (data && data.restaurante) {
@@ -281,11 +348,12 @@ function syncRestaurantData(restauranteId, baseId, retries = 3) {
               ? JSON.parse(data.restaurante.horarios_json)
               : data.restaurante.horarios_json;
             restaurantSchedules[restauranteId] = sched;
-          } catch(e) { console.warn(`[${restauranteId}] Error parseando horarios:`, e.message); }
+          } catch (e) {
+            console.warn(`[${restauranteId}] Error parseando horarios:`, e.message);
+          }
         }
         console.log(`[${restauranteId}] Sincronización OK: ${data.restaurante.nombre}`);
       } else if (retries > 0) {
-        console.warn(`[${restauranteId}] Datos incompletos — reintentando (${retries})...`);
         setTimeout(() => syncRestaurantData(restauranteId, baseId, retries - 1), 5000);
       }
     })
@@ -295,582 +363,534 @@ function syncRestaurantData(restauranteId, baseId, retries = 3) {
     });
 }
 
-function createSession(restauranteId) {
-  // ID base sin nonce — usado para links a la tienda y llamadas a la API
-  // Formato con nonce: "uuid_abc4" → base: "uuid"
-  const baseId = restauranteId.includes('_')
-    ? restauranteId.substring(0, restauranteId.lastIndexOf('_'))
-    : restauranteId;
-
-  if (sessions[restauranteId]) {
-    // Reutilizar solo si el cliente ya está inicializado y conectado
-    const existing = sessions[restauranteId];
-    if (existing.info && existing.info.wid) {
-      console.log(`[${restauranteId}] Sesión ya conectada, reutilizando`);
-      return existing;
-    }
-    // Sesión en estado desconocido — limpiar y crear de nuevo
-    console.log(`[${restauranteId}] Sesión en estado indeterminado — reemplazando`);
-    delete sessions[restauranteId];
-    existing.destroy().catch(() => {});
+// ── Creación y manejo de sesión Baileys ──────────────────────────────────────────────────
+async function createSession(restauranteId, reconnectAttempt = 0) {
+  if (isShuttingDown) return null;
+  if (manuallyDisconnected.has(restauranteId)) {
+    console.log(`[${restauranteId}] Desconectado manualmente — no iniciar`);
+    return null;
+  }
+  if (startingSessions.has(restauranteId)) {
+    console.log(`[${restauranteId}] Sesión ya en proceso de inicio — ignorando duplicado`);
+    return sessions[restauranteId]?.sock || null;
   }
 
-  console.log(`[${restauranteId}] Creando nueva sesión WhatsApp... (baseId=${baseId})`);
-
-  // Si la carpeta de auth tiene marcador de invalidación, borrarla ahora
-  const authDirCheck = path.join(DATA_DIR, `session-${restauranteId}`);
-  if (fs.existsSync(path.join(authDirCheck, '.invalidated'))) {
-    console.log(`[${restauranteId}] Carpeta auth inválida detectada — eliminando`);
-    try { fs.rmSync(authDirCheck, { recursive: true, force: true }); } catch(e) {
-      console.warn(`[${restauranteId}] No se pudo eliminar authDir inválido:`, e.message);
-    }
+  const existing = sessions[restauranteId];
+  if (existing && existing.status === 'connected' && existing.sock) {
+    console.log(`[${restauranteId}] Sesión ya conectada, reutilizando`);
+    return existing.sock;
   }
 
-  // Eliminar bloqueos residuales de Chromium para garantizar apertura limpia del perfil
-  removeChromiumLocks(restauranteId);
+  startingSessions.add(restauranteId);
+  const baseId  = getBaseId(restauranteId);
+  const authDir = path.join(BAILEYS_DIR, restauranteId);
+  if (!fs.existsSync(authDir)) fs.mkdirSync(authDir, { recursive: true });
 
-  const client = new Client({
-    authStrategy: new LocalAuth({
-      clientId: restauranteId,
-      dataPath: DATA_DIR
-    }),
-    webVersionCache: process.env.WA_VERSION_TYPE === 'none'
-      ? { type: 'none' }
-      : {
-          type: 'remote',
-          remotePath: process.env.WA_VERSION_REMOTE_PATH || 'https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/2.3000.1018944819-alpha.html',
-          strict: false
-        },
-    puppeteer: {
-      headless: true,
-      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromium',
-      args: [
-        '--no-sandbox',
-        '--disable-setuid-sandbox',
-        '--disable-dev-shm-usage',
-        '--disable-gpu',
-        '--no-zygote',
-        '--renderer-process-limit=1',
-        '--disable-extensions',
-        '--disable-background-networking',
-        '--disable-default-apps',
-        '--disable-sync',
-        '--disable-translate',
-        '--hide-scrollbars',
-        '--mute-audio',
-        '--safebrowsing-disable-auto-update',
-        '--disable-software-rasterizer',
-        '--no-first-run',
-        '--disable-crash-reporter',
-        '--disable-breakpad',
-        '--disk-cache-size=2097152',
-        '--media-cache-size=2097152',
-      ]
-    }
-  });
-
-  client.on('qr', async (qr) => {
-    console.log(`[${restauranteId}] QR generado`);
-    try {
-      const qrImage = await qrcode.toDataURL(qr, { margin: 1, width: 256 });
-      fs.writeFileSync(path.join(DATA_DIR, `qr_${restauranteId}.json`), JSON.stringify({ qr: qrImage, timestamp: Math.floor(Date.now()/1000) }));
-    } catch(e) {
-      // fallback: guardar el string raw
-      fs.writeFileSync(path.join(DATA_DIR, `qr_${restauranteId}.json`), JSON.stringify({ qr, timestamp: Math.floor(Date.now()/1000) }));
-    }
-  });
-
-  let readyTimer = null;
-  let readyCheckInterval = null;
-
-  function writeSessionConnected() {
-    const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-    const phone = client.info?.wid?.user || 'N/A';
-    console.log(`[${restauranteId}] ✅ Sesión activa detectada — phone: ${phone}`);
-    fs.writeFileSync(sesPath, JSON.stringify({ status: 'connected', phone }));
-    if (readyTimer) { clearTimeout(readyTimer); readyTimer = null; }
-    if (readyCheckInterval) { clearInterval(readyCheckInterval); readyCheckInterval = null; }
-
-    if (client.pupPage) {
-      // Intentar adjuntar WPP listener, con reintentos si falla en el primer intento
-      let wppRetries = 0;
-      const tryAttachWpp = () => {
-        attachWppMessageListener().then(() => {
-          if (!wppListenerAttached && wppRetries < 5) {
-            wppRetries++;
-            console.log(`[${restauranteId}] Reintentando WPP listener (intento ${wppRetries}/5)...`);
-            setTimeout(tryAttachWpp, 10000);
-          }
-        }).catch(e => {
-          if (wppRetries < 5) {
-            wppRetries++;
-            console.warn(`[${restauranteId}] Error en WPP listener (intento ${wppRetries}/5): ${e.message}`);
-            setTimeout(tryAttachWpp, 10000);
-          }
-        });
-      };
-      setTimeout(tryAttachWpp, 3000);
+  // Limpiar socket anterior si existía
+  if (existing) {
+    if (existing.reconnectTimer) clearTimeout(existing.reconnectTimer);
+    if (existing.syncTimer) clearInterval(existing.syncTimer);
+    if (existing.sock) {
+      try { existing.sock.ev.removeAllListeners(); } catch (e) {}
+      try { existing.sock.end(); } catch (e) {}
     }
   }
 
-  client.on('authenticated', () => {
-    console.log(`[${restauranteId}] 🔐 Autenticado — esperando 'ready'...`);
-    const qrPath = path.join(DATA_DIR, `qr_${restauranteId}.json`);
-    if (fs.existsSync(qrPath)) fs.unlinkSync(qrPath);
+  console.log(`[${restauranteId}] Iniciando sesión Baileys... (baseId=${baseId}, intento=${reconnectAttempt})`);
 
-    // Fallback: verificar cada 5s si client.info ya está disponible
-    readyCheckInterval = setInterval(() => {
-      if (client.info?.wid?.user) writeSessionConnected();
-    }, 5000);
+  try {
+    const [{ state, saveCreds }, version] = await Promise.all([
+      useMultiFileAuthState(authDir),
+      getWaVersion()
+    ]);
 
-    // Si ready no llega en 4 minutos, limpiar y permitir nuevo intento
-    readyTimer = setTimeout(async () => {
-      if (readyCheckInterval) { clearInterval(readyCheckInterval); readyCheckInterval = null; }
-      const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-      if (!fs.existsSync(sesPath)) {
-        console.warn(`[${restauranteId}] ⚠️ ready no llegó tras 4min — reiniciando sesión`);
-        try { await client.destroy(); } catch(e) {}
-        delete sessions[restauranteId];
-        // Borrar credenciales de LocalAuth para forzar QR nuevo
-        const authDir = path.join(DATA_DIR, `session-${restauranteId}`);
-        if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
-      }
-    }, 240000); // 4 minutos
-  });
+    const sock = makeWASocket({
+      version,
+      logger: silentLogger,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, silentLogger)
+      },
+      browser: Browsers.ubuntu('Chrome'),
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      generateHighQualityLinkPreview: false,
+      connectTimeoutMs: 30000,
+      keepAliveIntervalMs: 25000,
+      defaultQueryTimeoutMs: 30000,
+      retryRequestDelayMs: 500
+    });
 
-  // Fallback adicional: change_state cubre casos donde ready no se emite
-  client.on('change_state', (s) => {
-    console.log(`[${restauranteId}] Estado WA: ${s}`);
-    if (s === 'CONNECTED') writeSessionConnected();
-  });
+    const sessionObj = {
+      sock,
+      status: 'connecting',
+      phone: null,
+      baseId,
+      reconnectAttempts: reconnectAttempt,
+      reconnectTimer: null,
+      syncTimer: null,
+      connectedAt: null
+    };
+    sessions[restauranteId] = sessionObj;
+    ensureStores(restauranteId);
 
-  client.on('ready', () => {
-    console.log(`[${restauranteId}] ✅ WhatsApp listo (evento ready)`);
-    writeSessionConnected();
-    setTimeout(() => attachWppMessageListener(), 2000);
+    // Deduplicador de mensajes entrantes
+    const processedMsgIds = new Set();
 
-    // Pre-cargar WPP y aplicar parches de compatibilidad en segundo plano
-    if (client.pupPage) {
-      setTimeout(() => {
-        applyStatusPatch(client.pupPage).catch(e => console.warn(`[${restauranteId}] Pre-patch status:`, e.message));
-        injectWPP(client.pupPage).catch(e => console.warn(`[${restauranteId}] Pre-inyección WPP:`, e.message));
-      }, 3000);
-    }
+    // Persistir credenciales cada vez que WhatsApp las actualiza
+    sock.ev.on('creds.update', saveCreds);
 
-    syncRestaurantData(restauranteId, baseId);
-    setInterval(() => syncRestaurantData(restauranteId, baseId, 1), 15 * 60 * 1000);
+    // ── Eventos de conexión y QR ─────────────────────────────────────────────────────────
+    sock.ev.on('connection.update', async (update) => {
+      // Ignorar eventos de sockets viejos ya reemplazados
+      if (sessions[restauranteId]?.sock !== sock) return;
 
-    // Iniciar watchdog: verifica cada 3 min que el cliente sigue activo
-    lastMsgTs[restauranteId] = Date.now();
-    if (watchdogTimers[restauranteId]) clearInterval(watchdogTimers[restauranteId]);
-    watchdogTimers[restauranteId] = setInterval(async () => {
-      try {
-        const state = await client.getState();
-        console.log(`[${restauranteId}] [watchdog] estado=${state}`);
-        if (state !== 'CONNECTED') {
-          console.warn(`[${restauranteId}] [watchdog] ⚠️ Estado no CONNECTED (${state}) — reconectando`);
-          clearInterval(watchdogTimers[restauranteId]);
-          try { await client.destroy(); } catch(e) {}
-          delete sessions[restauranteId];
-          const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-          if (fs.existsSync(sesPath)) fs.unlinkSync(sesPath);
-          if (!manuallyDisconnected.has(restauranteId)) {
-            setTimeout(() => createSession(restauranteId), 3000);
-          }
+      const { connection, lastDisconnect, qr } = update;
+
+      if (qr) {
+        sessionObj.status = 'qr';
+        console.log(`[${restauranteId}] 📱 QR generado (instantáneo)`);
+        try {
+          const qrImage = await qrcode.toDataURL(qr, { margin: 1, width: 256 });
+          fs.writeFileSync(
+            path.join(DATA_DIR, `qr_${restauranteId}.json`),
+            JSON.stringify({ qr: qrImage, timestamp: Math.floor(Date.now() / 1000) })
+          );
+        } catch (e) {
+          fs.writeFileSync(
+            path.join(DATA_DIR, `qr_${restauranteId}.json`),
+            JSON.stringify({ qr, timestamp: Math.floor(Date.now() / 1000) })
+          );
         }
-      } catch(e) {
-        console.warn(`[${restauranteId}] [watchdog] ❌ getState() falló: ${e.message} — reconectando`);
-        clearInterval(watchdogTimers[restauranteId]);
-        try { await client.destroy(); } catch(e2) {}
-        delete sessions[restauranteId];
+        // Si hay QR activo, asegurarnos de que no exista un session_*.json viejo
         const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-        if (fs.existsSync(sesPath)) fs.unlinkSync(sesPath);
-        if (!manuallyDisconnected.has(restauranteId)) {
-          setTimeout(() => createSession(restauranteId), 5000);
+        if (fs.existsSync(sesPath)) {
+          try { fs.unlinkSync(sesPath); } catch (e) {}
         }
       }
-    }, 3 * 60 * 1000); // cada 3 minutos
-  });
 
-  client.on('auth_failure', (msg) => {
-    console.error(`[${restauranteId}] ❌ Auth fallida:`, msg);
-    delete sessions[restauranteId];
-    // Auth failure = credenciales inválidas, no reintentar automáticamente
-    // El usuario deberá reconectar escaneando QR nuevo
-    const authDir = path.join(DATA_DIR, `session-${restauranteId}`);
-    if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true });
-  });
+      if (connection === 'open') {
+        startingSessions.delete(restauranteId);
+        const rawJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+        const phone  = rawJid ? rawJid.split('@')[0].split(':')[0] : 'N/A';
 
-  client.on('disconnected', (reason) => {
-    console.log(`[${restauranteId}] Desconectado: ${reason}`);
-    if (watchdogTimers[restauranteId]) { clearInterval(watchdogTimers[restauranteId]); delete watchdogTimers[restauranteId]; }
-    delete sessions[restauranteId];
+        sessionObj.status = 'connected';
+        sessionObj.phone  = phone;
+        sessionObj.reconnectAttempts = 0;
+        sessionObj.connectedAt = Date.now();
 
-    // Si el servidor se está apagando o reiniciando por deploy, NO borrar ningún archivo de sesión
-    if (isShuttingDown) {
-      console.log(`[${restauranteId}] Servidor apagándose/reiniciando — credenciales preservadas en disco.`);
-      return;
-    }
+        // Guardar estado conectado y eliminar QR
+        const qrPath  = path.join(DATA_DIR, `qr_${restauranteId}.json`);
+        const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
+        if (fs.existsSync(qrPath)) { try { fs.unlinkSync(qrPath); } catch (e) {} }
+        fs.writeFileSync(sesPath, JSON.stringify({ status: 'connected', phone, timestamp: Date.now() }));
 
-    // Nunca reconectar si el usuario desconectó manualmente desde el panel
-    if (manuallyDisconnected.has(restauranteId)) {
-      console.log(`[${restauranteId}] Desconexión manual — no reconectar (razón: ${reason})`);
-      const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-      if (fs.existsSync(sesPath)) fs.unlinkSync(sesPath);
-      const authDir = path.join(DATA_DIR, `session-${restauranteId}`);
-      try { if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true }); } catch(e) {}
-      return;
-    }
+        console.log(`[${restauranteId}] ✅ WhatsApp CONECTADO (Baileys) — phone: +${phone}`);
 
-    // Si es un logout intencional desde WhatsApp móvil (dispositivo desvinculado)
-    if (reason === 'LOGOUT') {
-      console.log(`[${restauranteId}] 📱 Logout detectado desde el teléfono — limpiando sesión`);
-      const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-      if (fs.existsSync(sesPath)) fs.unlinkSync(sesPath);
-      const authDir = path.join(DATA_DIR, `session-${restauranteId}`);
-      try { if (fs.existsSync(authDir)) fs.rmSync(authDir, { recursive: true, force: true }); } catch(e) {}
-      return;
-    }
-
-    // Para cualquier otra causa (caída de red, restart, etc.), preservar session_*.json y reintentar
-    console.log(`[${restauranteId}] 🔄 Reconexión automática programada en 8s... (razón: ${reason})`);
-    setTimeout(() => {
-      if (!sessions[restauranteId] && !manuallyDisconnected.has(restauranteId) && !isShuttingDown) {
-        console.log(`[${restauranteId}] 🔄 Ejecutando reconexión automática`);
-        createSession(restauranteId);
+        // Sincronizar datos del restaurante (nombre, horarios, bienvenida, etc.)
+        syncRestaurantData(restauranteId, baseId);
+        if (sessionObj.syncTimer) clearInterval(sessionObj.syncTimer);
+        sessionObj.syncTimer = setInterval(() => syncRestaurantData(restauranteId, baseId, 1), 15 * 60 * 1000);
       }
-    }, 8000);
-  });
 
-  // ── Listener secundario con WPPConnect (WA-JS) ──────────────────────────────
-  // Si whatsapp-web.js experimenta retraso o desfase en los selectores de WhatsApp Web,
-  // WPPConnect captura los mensajes entrantes directamente desde el socket/store de WhatsApp
-  let wppListenerAttached = false;
-  async function attachWppMessageListener() {
-    if (wppListenerAttached || !client.pupPage) return;
-    try {
-      await injectWPP(client.pupPage);
-      const exposeName = `onWppMsg_${restauranteId.replace(/[^a-zA-Z0-9]/g, '_')}`;
-      try {
-        await client.pupPage.exposeFunction(exposeName, async (rawMsg) => {
-          try {
-            await handleMsg(rawMsg);
-          } catch(err) {
-            console.error(`[${restauranteId}] Error en handleMsg vía WPP:`, err.message);
+      if (connection === 'close') {
+        startingSessions.delete(restauranteId);
+        const statusCode = lastDisconnect?.error?.output?.statusCode;
+        const errMessage = lastDisconnect?.error?.message || String(statusCode || 'unknown');
+        console.log(`[${restauranteId}] Conexión cerrada (code=${statusCode}, msg=${errMessage})`);
+
+        if (sessionObj.syncTimer) {
+          clearInterval(sessionObj.syncTimer);
+          sessionObj.syncTimer = null;
+        }
+
+        if (isShuttingDown) {
+          console.log(`[${restauranteId}] Apagado limpio — credenciales preservadas`);
+          return;
+        }
+
+        if (manuallyDisconnected.has(restauranteId)) {
+          console.log(`[${restauranteId}] Desconexión manual — no reconectar`);
+          await clearSessionData(restauranteId, false);
+          return;
+        }
+
+        // 401 (loggedOut) o 403 (forbidden/ban) → sesión revocada desde el teléfono
+        if (statusCode === DisconnectReason.loggedOut || statusCode === 401 || statusCode === 403) {
+          console.log(`[${restauranteId}] 📱 Sesión cerrada desde el teléfono (code=${statusCode}) — limpiando`);
+          await clearSessionData(restauranteId, false);
+          return;
+        }
+
+        // 515 (restartRequired) → normal justo después de escanear el QR, reconectar en 1s
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired || statusCode === 515;
+        const nextAttempt = isRestartRequired ? 0 : (sessionObj.reconnectAttempts + 1);
+        const delayMs = isRestartRequired ? 1000 : Math.min(30000, 2000 * Math.pow(2, Math.min(nextAttempt - 1, 4)));
+
+        sessionObj.status = 'connecting';
+        console.log(`[${restauranteId}] 🔄 Reconectando en ${Math.round(delayMs / 1000)}s... (code=${statusCode})`);
+        sessionObj.reconnectTimer = setTimeout(() => {
+          if (!isShuttingDown && !manuallyDisconnected.has(restauranteId)) {
+            createSession(restauranteId, nextAttempt).catch(e =>
+              console.error(`[${restauranteId}] Error reconectando:`, e.message)
+            );
           }
-        });
-      } catch(expErr) {} // Si ya fue expuesta anteriormente, continuar
+        }, delayMs);
+      }
+    });
 
-      await client.pupPage.evaluate((fnName) => {
-        if (window.WPP && window.WPP.on && !window._wppMsgHooked) {
-          window._wppMsgHooked = true;
-          window.WPP.on('chat.new_message', (m) => {
-            if (!m || m.fromMe) return;
-            const from = m.from || m.chatId || '';
-            const body = m.body || m.caption || '';
-            const msgId = m.id?._serialized || m.id || String(Date.now());
-            if (window[fnName]) {
-              window[fnName]({
-                from,
-                fromMe: false,
-                body,
-                type: m.type || 'chat',
-                id: { id: msgId, _serialized: msgId }
-              });
-            }
+    // ── Sincronización ligera de chats/contactos para Inbox y Estados ────────────────────
+    sock.ev.on('messaging-history.set', ({ chats, contacts, messages }) => {
+      if (Array.isArray(contacts)) {
+        for (const c of contacts) {
+          if (c.id && c.id.endsWith('@s.whatsapp.net')) {
+            recordChat(restauranteId, c.id, { name: c.name || c.notify || c.verifiedName });
+          }
+        }
+      }
+      if (Array.isArray(chats)) {
+        for (const ch of chats) {
+          if (ch.id && !ch.id.endsWith('@g.us') && ch.id !== 'status@broadcast') {
+            recordChat(restauranteId, ch.id, {
+              name: ch.name || ch.id.split('@')[0],
+              unread: ch.unreadCount || 0,
+              timestamp: Number(ch.conversationTimestamp) || Math.floor(Date.now() / 1000)
+            });
+          }
+        }
+      }
+      if (Array.isArray(messages)) {
+        for (const m of messages.slice(-100)) {
+          const jid = m.key?.remoteJid;
+          if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') continue;
+          const body = extractMessageText(m.message);
+          const type = getMessageType(m.message);
+          if (type === 'system') continue;
+          recordMessage(restauranteId, jid, {
+            id: m.key.id,
+            body: body || (type !== 'chat' ? `[${type}]` : ''),
+            fromMe: !!m.key.fromMe,
+            timestamp: Number(m.messageTimestamp) || Math.floor(Date.now() / 1000),
+            type
           });
-          console.log('[WPP] Listener chat.new_message registrado exitosamente');
         }
-      }, exposeName);
-      wppListenerAttached = true;
-      console.log(`[${restauranteId}] 🛡️ Listener WPPConnect activo como respaldo para captura de mensajes`);
-    } catch(e) {
-      console.warn(`[${restauranteId}] Aviso registrando listener WPP:`, e.message);
-    }
-  }
-
-  // Deduplicador: evita procesar el mismo mensaje dos veces si disparan ambos eventos
-  const _processedMsgIds = new Set();
-
-  async function handleMsg(msg) {
-    if (!msg || !msg.from) return;
-    if (msg.fromMe) {
-      console.log(`[${restauranteId}] ℹ️ Mensaje enviado desde la propia cuenta (${msg.from}) — ignorado para evitar bucles`);
-      return;
-    }
-    if (msg.from.endsWith('@g.us') || msg.isGroupMsg) {
-      console.log(`[${restauranteId}] ℹ️ Mensaje de grupo ignorado (${msg.from})`);
-      return;
-    }
-
-    // Deduplicar por ID de mensaje
-    const msgId = msg.id?.id || msg.id?._serialized;
-    if (msgId) {
-      if (_processedMsgIds.has(msgId)) return;
-      _processedMsgIds.add(msgId);
-      // Limpiar el set cada 500 entradas para no crecer indefinidamente
-      if (_processedMsgIds.size > 500) _processedMsgIds.clear();
-    }
-
-    // chatId completo tal como WhatsApp lo conoce (puede ser @c.us o @lid)
-    const fullChatId = msg.from;
-    // Número sin sufijo — usado para comparaciones internas y activo check
-    const from = msg.from.replace(/@\S+$/, '');
-
-    // Obtener número de teléfono real del contacto (resuelve cuentas @lid)
-    let realPhone = from;
-    try {
-      if (typeof msg.getContact === 'function') {
-        const contact = await msg.getContact();
-        if (contact && contact.number) realPhone = contact.number;
       }
-    } catch(e) { /* usar from como fallback */ }
+    });
 
-    // Guardar mapa teléfono normalizado → chatId real para notificaciones correctas
-    const phoneKey = normalizePhone(realPhone);
-    if (!chatIdMap[restauranteId]) chatIdMap[restauranteId] = {};
-    chatIdMap[restauranteId][phoneKey] = fullChatId;
-
-    // Extraer texto del mensaje — WA Web varía según versión y tipo
-    const rawBody = (
-      msg.body ||
-      msg._data?.body ||
-      msg._data?.caption ||
-      msg._data?.text ||
-      (msg.hasQuotedMsg ? '' : '') ||
-      ''
-    );
-    const body = rawBody.replace(/[\u200b-\u200f\u202a-\u202e\u2060\ufeff]/g, '').trim();
-
-    console.log(`[${restauranteId}] msg from=${from} type=${msg.type} body=${JSON.stringify(body.substring(0,50))}`);
-
-    // Siempre responder, incluso si el mensaje no tiene texto (imagen, audio, sticker, etc.)
-    // Solo ignorar mensajes de estado de WA
-    if (msg.type === 'e2e_notification' || msg.type === 'notification_template' || msg.type === 'call_log') {
-      console.log(`[${restauranteId}] Ignorando msg de sistema tipo=${msg.type}`);
-      return;
-    }
-
-    console.log(`[${restauranteId}] Mensaje de ${from}: ${JSON.stringify(body.substring(0, 60))}`);
-    logActivity(restauranteId, { type: 'in', text: `${from}: ${body.substring(0, 40)}` });
-
-    // Link usa siempre el ID (UUID inmutable) — más estable que el slug que puede cambiar
-    const storeLink = `${STORE_URL}/tienda.php?r=${baseId}&tel=${realPhone}&cid=${encodeURIComponent(fullChatId)}`;
-    const restName  = restaurantNames[restauranteId] || 'nuestro restaurante';
-    const bl        = body.toLowerCase();
-
-    const chatId = msg.from.includes('@') ? msg.from : `${msg.from}@c.us`;
-    console.log(`[${restauranteId}] Respondiendo a chatId=${chatId} | Link: ${storeLink}`);
-
-    // --- PEDIDO ACTIVO: no responder si el cliente ya tiene un pedido en proceso ---
-    // Usar realPhone (número real resuelto) para mayor precisión en la búsqueda
-    let tieneActivo = false;
-    for (const telParam of [realPhone, from]) {
-      try {
-        const activeRes = await fetch(
-          `${API_URL}/pedidos/activo?restaurante_id=${baseId}&telefono=${encodeURIComponent(telParam)}&cid=${encodeURIComponent(fullChatId)}`,
-          { signal: AbortSignal.timeout(4000) }
-        );
-        if (activeRes.ok) {
-          const activeData = await activeRes.json();
-          if (activeData.activo) { tieneActivo = true; break; }
-          break; // respuesta válida (false) → no reintentar
+    sock.ev.on('chats.upsert', (chats) => {
+      for (const ch of chats) {
+        if (ch.id && !ch.id.endsWith('@g.us') && ch.id !== 'status@broadcast') {
+          recordChat(restauranteId, ch.id, {
+            name: ch.name || ch.id.split('@')[0],
+            unread: ch.unreadCount || 0,
+            timestamp: Number(ch.conversationTimestamp) || Math.floor(Date.now() / 1000)
+          });
         }
-      } catch(e) {
-        console.warn(`[${restauranteId}] Aviso verificando pedido activo (${telParam}):`, e.message);
-        // Si hay fallo de red con la API, no bloquear el bot; continuar normalmente
       }
-    }
-    if (tieneActivo) {
-      console.log(`[${restauranteId}] Cliente ${realPhone} tiene pedido activo — sin respuesta automática`);
-      return;
-    }
+    });
 
-    // --- VALIDACIÓN DE HORARIO ---
-    const isAskingForHours = bl.match(/horario|horarios|hora|abren|cierran|atenci[oó]n/);
-    if (!isAskingForHours && restaurantSchedules[restauranteId] && !isStoreOpen(restauranteId)) {
-      const closedMsg = restaurantClosedMsgs[restauranteId] || `Lo sentimos, por ahora estamos cerrados 🕐\n\nPuedes ver nuestro menú y hacer tu pedido cuando abramos:\n${storeLink}`;
-      const nextOpen = getNextOpeningTime(restauranteId);
-      const finalClosedMsg = closedMsg
-        .replace(/{negocio}/g, restName)
-        .replace(/{nombre}/g, 'amigo')
-        .replace(/{link_menu}/g, storeLink)
-        .replace(/{hora_apertura}/g, nextOpen || 'pronto');
-      try {
-        await client.sendMessage(chatId, finalClosedMsg);
-        logActivity(restauranteId, { type: 'out', text: `(Cerrado) ${finalClosedMsg.substring(0, 40)}...` });
-        return;
-      } catch(e) {
-        console.error(`[${restauranteId}] Error enviando msg cerrado, enviando bienvenida:`, e);
-        // si falla, caer al mensaje de bienvenida normal
+    sock.ev.on('contacts.upsert', (contacts) => {
+      for (const c of contacts) {
+        if (c.id && c.id.endsWith('@s.whatsapp.net')) {
+          recordChat(restauranteId, c.id, { name: c.name || c.notify || c.verifiedName });
+        }
       }
-    }
+    });
 
-    try {
-      let texto;
+    // ── Mensajes entrantes (Bot automático de bienvenida + Inbox) ────────────────────────
+    sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' || !Array.isArray(messages)) return;
 
-      if (bl.match(/horario|horarios|hora|abren|cierran|atenci[oó]n/)) {
-        texto = `🕐 *Horarios:*\n\nLun–Vie: 11:00am – 10:00pm\nSáb: 11:00am – 11:00pm\nDom: Cerrado\n\n👉 Haz tu pedido aquí:\n${storeLink}`;
-        logActivity(restauranteId, { type: 'out', text: 'Respuesta: Horarios' });
-      } else if (bl.match(/domicilio|delivery|env[ií]o|despacho|llevan/)) {
-        const dt = restaurantDeliveryTimes[restauranteId] || 25;
-        texto = `🛵 Sí hacemos domicilios. Tiempo estimado: ${dt}–${dt + 15} min.\n\n👉 Haz tu pedido aquí:\n${storeLink}`;
-        logActivity(restauranteId, { type: 'out', text: 'Respuesta: Domicilios' });
-      } else {
-        // Saludo de apertura: personalizado (bot_bienvenida) o genérico
-        const customGreeting = restaurantWelcomeMsgs[restauranteId];
-        const greeting = customGreeting
-          ? customGreeting.replace(/{negocio}/g, restName).replace(/{nombre}/g, 'amigo').replace(/{link_menu}/g, storeLink).replace(/{hora_apertura}/g, '')
-          : `¡Hola! 👋 Bienvenido a *${restName}*.`;
+      for (const msg of messages) {
+        try {
+          if (!msg || !msg.key || !msg.message) continue;
 
-        texto = `${greeting}\n\n🛒 Haz tu pedido aquí:\n${storeLink}\n\nSelecciona tus productos, elige adiciones y confirma en segundos. 😊`;
-        logActivity(restauranteId, { type: 'out', text: `Saludo enviado (${restName})` });
-      }
+          const remoteJid = msg.key.remoteJid;
+          if (!remoteJid || remoteJid === 'status@broadcast' || remoteJid.endsWith('@g.us') || remoteJid.endsWith('@newsletter')) {
+            continue;
+          }
 
-      if (texto) {
-        let enviado = false;
+          const msgType = getMessageType(msg.message);
+          if (msgType === 'system') continue;
 
-        // Método 1: WPP directo (wa-js) — más confiable cuando ready no disparó correctamente
-        if (client.pupPage) {
-          try {
-            await injectWPP(client.pupPage);
-            const wppOk = await Promise.race([
-              client.pupPage.evaluate(async (to, txt) => {
-                if (window.WPP && window.WPP.chat && typeof window.WPP.chat.sendTextMessage === 'function') {
-                  await window.WPP.chat.sendTextMessage(to, txt);
-                  return true;
-                }
-                return false;
-              }, chatId, texto),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('WPP timeout 15s')), 15000))
-            ]);
-            if (wppOk) {
-              enviado = true;
-              console.log(`[${restauranteId}] ✅ Mensaje enviado vía WPP a ${from}`);
+          const body = extractMessageText(msg.message);
+          const msgTs = Number(msg.messageTimestamp) || Math.floor(Date.now() / 1000);
+
+          // Guardar en el store del Inbox (tanto entrantes como salientes)
+          recordChat(restauranteId, remoteJid, {
+            name: msg.pushName || remoteJid.split('@')[0],
+            timestamp: msgTs
+          });
+          recordMessage(restauranteId, remoteJid, {
+            id: msg.key.id,
+            body: body || (msgType !== 'chat' ? `[${msgType}]` : ''),
+            fromMe: !!msg.key.fromMe,
+            timestamp: msgTs,
+            type: msgType
+          });
+
+          // Ignorar mensajes propios para evitar bucles
+          if (msg.key.fromMe) continue;
+
+          // Ignorar mensajes viejos (> 2 minutos) de sincronización offline
+          const nowSec = Math.floor(Date.now() / 1000);
+          if (msgTs && (nowSec - msgTs) > 120) {
+            console.log(`[${restauranteId}] ℹ️ Mensaje antiguo ignorado (${nowSec - msgTs}s)`);
+            continue;
+          }
+
+          // Deduplicar por ID
+          const msgId = msg.key.id;
+          if (msgId) {
+            if (processedMsgIds.has(msgId)) continue;
+            processedMsgIds.add(msgId);
+            if (processedMsgIds.size > 500) processedMsgIds.clear();
+          }
+
+          // Resolver teléfono real (soporte nativo para @s.whatsapp.net y @lid en Baileys v7)
+          let replyJid = remoteJid;
+          let realPhone = '';
+
+          if (msg.key.remoteJidAlt && msg.key.remoteJidAlt.endsWith('@s.whatsapp.net')) {
+            realPhone = msg.key.remoteJidAlt.split('@')[0].split(':')[0];
+          } else if (remoteJid.endsWith('@s.whatsapp.net')) {
+            realPhone = remoteJid.split('@')[0].split(':')[0];
+          } else if (remoteJid.endsWith('@lid')) {
+            // Intentar resolver LID → PN usando el mapeo interno de Baileys v7
+            try {
+              const pnJid = await sock.signalRepository?.lidMapping?.getPNForLID?.(remoteJid);
+              if (pnJid) {
+                realPhone = String(pnJid).split('@')[0].split(':')[0];
+              }
+            } catch (e) {}
+            if (!realPhone) realPhone = remoteJid.split('@')[0];
+          } else {
+            realPhone = remoteJid.split('@')[0];
+          }
+
+          const from = realPhone;
+          const phoneKey = normalizePhone(realPhone);
+          if (phoneKey) {
+            if (!chatIdMap[restauranteId]) chatIdMap[restauranteId] = {};
+            if (!chatIdMap[baseId])        chatIdMap[baseId]        = {};
+            chatIdMap[restauranteId][phoneKey] = replyJid;
+            chatIdMap[baseId][phoneKey]        = replyJid;
+          }
+
+          console.log(`[${restauranteId}] 📩 Mensaje de ${from} (${replyJid}) tipo=${msgType}: ${JSON.stringify(body.substring(0, 60))}`);
+          logActivity(restauranteId, { type: 'in', text: `${from}: ${(body || `[${msgType}]`).substring(0, 40)}` });
+
+          const storeLink = `${STORE_URL}/tienda.php?r=${baseId}&tel=${realPhone}&cid=${encodeURIComponent(replyJid)}`;
+          const restName  = restaurantNames[restauranteId] || 'nuestro restaurante';
+          const bl        = body.toLowerCase();
+
+          // --- PEDIDO ACTIVO: no responder si el cliente ya tiene un pedido en proceso ---
+          let tieneActivo = false;
+          const telsToCheck = Array.from(new Set([realPhone, phoneKey].filter(Boolean)));
+          for (const telParam of telsToCheck) {
+            try {
+              const activeRes = await fetch(
+                `${API_URL}/pedidos/activo?restaurante_id=${baseId}&telefono=${encodeURIComponent(telParam)}&cid=${encodeURIComponent(replyJid)}`,
+                { signal: AbortSignal.timeout(4000) }
+              );
+              if (activeRes.ok) {
+                const activeData = await activeRes.json();
+                if (activeData.activo) { tieneActivo = true; break; }
+                break;
+              }
+            } catch (e) {
+              console.warn(`[${restauranteId}] Aviso verificando pedido activo (${telParam}):`, e.message);
             }
-          } catch(wppErr) {
-            console.warn(`[${restauranteId}] WPP sendTextMessage falló (${wppErr.message}), probando client.sendMessage...`);
           }
-        }
-
-        // Método 2: whatsapp-web.js nativo con timeout de 20s
-        if (!enviado) {
-          try {
-            await Promise.race([
-              client.sendMessage(chatId, texto),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('sendMessage timeout 20s')), 20000))
-            ]);
-            enviado = true;
-            console.log(`[${restauranteId}] ✅ Mensaje enviado vía client.sendMessage a ${from}`);
-          } catch(sendErr) {
-            console.warn(`[${restauranteId}] client.sendMessage falló (${sendErr.message})`);
+          if (tieneActivo) {
+            console.log(`[${restauranteId}] Cliente ${realPhone} tiene pedido activo — sin respuesta automática`);
+            continue;
           }
-        }
 
-        // Método 3: msg.reply() como último recurso
-        if (!enviado && typeof msg.reply === 'function') {
-          try {
-            await Promise.race([
-              msg.reply(texto),
-              new Promise((_, rej) => setTimeout(() => rej(new Error('reply timeout 15s')), 15000))
-            ]);
-            enviado = true;
-            console.log(`[${restauranteId}] ✅ Mensaje enviado vía msg.reply() a ${from}`);
-          } catch(replyErr) {
-            console.warn(`[${restauranteId}] msg.reply falló (${replyErr.message})`);
+          // --- VALIDACIÓN DE HORARIO ---
+          const isAskingForHours = bl.match(/horario|horarios|hora|abren|cierran|atenci[oó]n/);
+          if (!isAskingForHours && restaurantSchedules[restauranteId] && !isStoreOpen(restauranteId)) {
+            const closedMsg = restaurantClosedMsgs[restauranteId] ||
+              `Lo sentimos, por ahora estamos cerrados 🕐\n\nPuedes ver nuestro menú y hacer tu pedido cuando abramos:\n${storeLink}`;
+            const nextOpen = getNextOpeningTime(restauranteId);
+            const finalClosedMsg = closedMsg
+              .replace(/{negocio}/g, restName)
+              .replace(/{nombre}/g, msg.pushName || 'amigo')
+              .replace(/{link_menu}/g, storeLink)
+              .replace(/{hora_apertura}/g, nextOpen || 'pronto');
+            try {
+              await sock.sendMessage(replyJid, { text: finalClosedMsg });
+              logActivity(restauranteId, { type: 'out', text: `(Cerrado) ${finalClosedMsg.substring(0, 40)}...` });
+              console.log(`[${restauranteId}] ✅ Mensaje de cerrado enviado a ${from}`);
+              continue;
+            } catch (e) {
+              console.error(`[${restauranteId}] Error enviando msg cerrado:`, e.message);
+            }
           }
-        }
 
-        if (!enviado) {
-          console.error(`[${restauranteId}] ❌ Todos los métodos de envío fallaron para ${from}`);
-        } else {
-          console.log(`[${restauranteId}] ✅ Mensaje enviado correctamente a ${from}`);
+          // --- CONSTRUIR RESPUESTA AUTOMÁTICA ---
+          let texto;
+          if (bl.match(/horario|horarios|hora|abren|cierran|atenci[oó]n/)) {
+            texto = `🕐 *Horarios:*\n\nLun–Vie: 11:00am – 10:00pm\nSáb: 11:00am – 11:00pm\nDom: Cerrado\n\n👉 Haz tu pedido aquí:\n${storeLink}`;
+            logActivity(restauranteId, { type: 'out', text: 'Respuesta: Horarios' });
+          } else if (bl.match(/domicilio|delivery|env[ií]o|despacho|llevan/)) {
+            const dt = restaurantDeliveryTimes[restauranteId] || 25;
+            texto = `🛵 Sí hacemos domicilios. Tiempo estimado: ${dt}–${dt + 15} min.\n\n👉 Haz tu pedido aquí:\n${storeLink}`;
+            logActivity(restauranteId, { type: 'out', text: 'Respuesta: Domicilios' });
+          } else {
+            const customGreeting = restaurantWelcomeMsgs[restauranteId];
+            const greeting = customGreeting
+              ? customGreeting
+                  .replace(/{negocio}/g, restName)
+                  .replace(/{nombre}/g, msg.pushName || 'amigo')
+                  .replace(/{link_menu}/g, storeLink)
+                  .replace(/{hora_apertura}/g, '')
+              : `¡Hola! 👋 Bienvenido a *${restName}*.`;
+
+            texto = `${greeting}\n\n🛒 Haz tu pedido aquí:\n${storeLink}\n\nSelecciona tus productos, elige adiciones y confirma en segundos. 😊`;
+            logActivity(restauranteId, { type: 'out', text: `Saludo enviado (${restName})` });
+          }
+
+          if (texto) {
+            await sock.sendMessage(replyJid, { text: texto });
+            console.log(`[${restauranteId}] ✅ Respuesta automática enviada a ${from}`);
+          }
+        } catch (err) {
+          console.error(`[${restauranteId}] ❌ Error procesando mensaje entrante:`, err.message);
         }
       }
-    } catch(e) {
-      console.error(`[${restauranteId}] ❌ Error enviando respuesta:`, e.message);
-      logActivity(restauranteId, { type: 'out', text: `Error al responder: ${e.message.substring(0,25)}` });
-    }
-  }
+    });
 
-  // Escuchar mensajes entrantes — usar ambos eventos para compatibilidad
-  // 'message' = solo entrantes | 'message_create' = todos (filtrar fromMe dentro de handleMsg)
-  client.on('message', async (msg) => {
-    try { await handleMsg(msg); } catch(e) { console.error(`[${restauranteId}] Error handleMsg(message):`, e.message); }
-  });
-  client.on('message_create', async (msg) => {
-    if (msg.fromMe) {
-      console.log(`[${restauranteId}] ℹ️ Mensaje enviado desde el propio número vinculado (+${client.info?.wid?.user || ''}) — el bot lo ignora para evitar bucle`);
-      return;
-    }
-    try { await handleMsg(msg); } catch(e) { console.error(`[${restauranteId}] Error handleMsg(message_create):`, e.message); }
-  });
-
-  sessions[restauranteId] = client;
-
-  console.log(`[${restauranteId}] Iniciando cliente WhatsApp...`);
-  client.initialize().catch(err => {
-    console.error(`[${restauranteId}] FATAL initialize():`, err.message);
+    startingSessions.delete(restauranteId);
+    return sock;
+  } catch (err) {
+    startingSessions.delete(restauranteId);
+    console.error(`[${restauranteId}] ❌ Error fatal creando sesión Baileys:`, err.message);
     delete sessions[restauranteId];
-    // Limpiar archivos para forzar QR nuevo en el próximo intento
-    const qrPath = path.join(DATA_DIR, `qr_${restauranteId}.json`);
-    const sesPath = path.join(DATA_DIR, `session_${restauranteId}.json`);
-    if (fs.existsSync(qrPath)) fs.unlinkSync(qrPath);
-    if (fs.existsSync(sesPath)) fs.unlinkSync(sesPath);
-  });
-
-  sessions[restauranteId] = client;
-  return client;
+    return null;
+  }
 }
 
-app.get('/', (req, res) => res.json({
-  status: 'online',
-  service: 'CMNexo WA Bridge',
-  version: '1.3.0',
-  image_support: true,
-  data_dir: fs.existsSync(DATA_DIR) ? 'active' : 'missing'
-}));
+// ── Búsqueda de sesión por baseId ────────────────────────────────────────────────────────
+function findSessionByBaseId(baseId) {
+  if (sessions[baseId] && sessions[baseId].status === 'connected') {
+    return { session: sessions[baseId], sessionId: baseId };
+  }
+  for (const [sid, session] of Object.entries(sessions)) {
+    if (getBaseId(sid) === baseId && session.status === 'connected') {
+      return { session, sessionId: sid };
+    }
+  }
+  // Fallback: si hay alguna en connecting/qr por si acaso
+  if (sessions[baseId]) return { session: sessions[baseId], sessionId: baseId };
+  for (const [sid, session] of Object.entries(sessions)) {
+    if (getBaseId(sid) === baseId) return { session, sessionId: sid };
+  }
+  return null;
+}
 
+// ── Carga segura de imágenes/videos (Base64 o URL) ───────────────────────────────────────
+async function loadMediaBuffer(source) {
+  if (!source || typeof source !== 'string') return null;
+  const src = source.trim();
+
+  // 1. Data URI Base64
+  if (src.startsWith('data:')) {
+    const match = src.match(/^data:([a-zA-Z0-9\/+.-]+);base64,(.+)$/s);
+    if (match) {
+      const mimetype = match[1].split(';')[0].trim().toLowerCase();
+      const buffer   = Buffer.from(match[2].replace(/\s/g, ''), 'base64');
+      return { buffer, mimetype, isVideo: mimetype.startsWith('video/') };
+    }
+  }
+
+  // 2. Base64 puro
+  if (!src.startsWith('http://') && !src.startsWith('https://') && src.length > 200) {
+    return {
+      buffer: Buffer.from(src.replace(/\s/g, ''), 'base64'),
+      mimetype: 'image/jpeg',
+      isVideo: false
+    };
+  }
+
+  // 3. URL remota
+  let url = src;
+  if (url.startsWith('http://cmnexo.com')) {
+    url = url.replace('http://cmnexo.com', 'https://cmnexo.com');
+  }
+
+  const resp = await fetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      'Accept': 'image/*,video/*,*/*'
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} descargando media`);
+
+  const buffer = Buffer.from(await resp.arrayBuffer());
+  let mimetype = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  if (!mimetype || mimetype === 'application/octet-stream' || !mimetype.includes('/')) {
+    if (/\.png(\?|$)/i.test(url))  mimetype = 'image/png';
+    else if (/\.webp(\?|$)/i.test(url)) mimetype = 'image/webp';
+    else if (/\.gif(\?|$)/i.test(url))  mimetype = 'image/gif';
+    else if (/\.mp4(\?|$)/i.test(url))  mimetype = 'video/mp4';
+    else mimetype = 'image/jpeg';
+  }
+
+  return { buffer, mimetype, isVideo: mimetype.startsWith('video/') };
+}
+
+// ── Tamaño de disco para /health ─────────────────────────────────────────────────────────
 function getDirSizeBytes(dirPath) {
   let size = 0;
   try {
     if (!fs.existsSync(dirPath)) return 0;
-    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
-    for (const ent of entries) {
+    for (const ent of fs.readdirSync(dirPath, { withFileTypes: true })) {
       const full = path.join(dirPath, ent.name);
-      if (ent.isDirectory()) {
-        size += getDirSizeBytes(full);
-      } else {
-        try { size += fs.statSync(full).size; } catch(e) {}
-      }
+      if (ent.isDirectory()) size += getDirSizeBytes(full);
+      else { try { size += fs.statSync(full).size; } catch (e) {} }
     }
-  } catch(e) {}
+  } catch (e) {}
   return size;
 }
 
+// =========================================================================================
+// ENDPOINTS HTTP (100% compatibles con CMNexo frontend + PHP backend)
+// =========================================================================================
+
+app.get('/', (req, res) => res.json({
+  status: 'online',
+  service: 'CMNexo WA Bridge',
+  engine: 'baileys-v7',
+  version: '2.0.0',
+  image_support: true,
+  data_dir: fs.existsSync(DATA_DIR) ? 'active' : 'missing'
+}));
+
 app.get('/health', (req, res) => {
   const m = process.memoryUsage();
-  let volumeUsedMb = 0;
+  const totalBytes = getDirSizeBytes(DATA_DIR);
   const sessionsInfo = [];
   try {
-    if (fs.existsSync(DATA_DIR)) {
-      const entries = fs.readdirSync(DATA_DIR, { withFileTypes: true });
-      for (const ent of entries) {
-        if (ent.isDirectory() && ent.name.startsWith('session-')) {
-          const sBytes = getDirSizeBytes(path.join(DATA_DIR, ent.name));
-          const sMb = Math.round(sBytes / 1024 / 1024);
-          volumeUsedMb += sMb;
-          sessionsInfo.push({ id: ent.name.replace('session-', ''), size_mb: sMb });
+    if (fs.existsSync(BAILEYS_DIR)) {
+      for (const ent of fs.readdirSync(BAILEYS_DIR, { withFileTypes: true })) {
+        if (ent.isDirectory()) {
+          const sKb = Math.round(getDirSizeBytes(path.join(BAILEYS_DIR, ent.name)) / 1024);
+          sessionsInfo.push({ id: ent.name, size_kb: sKb, status: sessions[ent.name]?.status || 'disk_only' });
         }
       }
     }
-  } catch(e) {}
+  } catch (e) {}
 
   res.status(200).json({
     status: 'OK',
+    engine: 'baileys-v7',
     uptime: Math.round(process.uptime()),
-    active_sessions: Object.keys(sessions).length,
-    volume_used_mb: volumeUsedMb,
+    active_sessions: Object.values(sessions).filter(s => s.status === 'connected').length,
+    total_sessions: Object.keys(sessions).length,
+    volume_used_mb: Math.round((totalBytes / 1024 / 1024) * 100) / 100,
     sessions_on_disk: sessionsInfo,
     memory_mb: {
       rss: Math.round(m.rss / 1024 / 1024),
@@ -880,167 +900,111 @@ app.get('/health', (req, res) => {
   });
 });
 
-// Endpoint de diagnóstico: inspecciona el estado interno del cliente WA y del Store WPP
-app.get('/diag/:id?', async (req, res) => {
+app.get('/diag/:id?', (req, res) => {
   const id = req.params.id;
   const sesIds = id ? [id] : Object.keys(sessions);
   const result = {};
   for (const sid of sesIds) {
-    const cl = sessions[sid];
-    if (!cl) { result[sid] = { error: 'Sin sesión en memoria' }; continue; }
-    const info = {
-      hasInfo: !!(cl.info && cl.info.wid),
-      phone: cl.info?.wid?.user || null,
-      pupPage: !!cl.pupPage,
-      wppInjected: false,
-      wppChatAvail: false,
-      storeAvail: false,
+    const s = sessions[sid];
+    if (!s) { result[sid] = { error: 'Sin sesión en memoria' }; continue; }
+    result[sid] = {
+      engine: 'baileys-v7',
+      status: s.status,
+      hasInfo: s.status === 'connected',
+      phone: s.phone,
+      connectedAt: s.connectedAt ? new Date(s.connectedAt).toISOString() : null,
       restaurantName: restaurantNames[sid] || null,
       restaurantSchedule: restaurantSchedules[sid] ? 'cargado' : 'NO cargado',
+      knownChats: chatStore[sid]?.size || 0,
+      knownContacts: contactJids[sid]?.size || 0
     };
-    if (cl.pupPage) {
-      try {
-        const diagResult = await Promise.race([
-          cl.pupPage.evaluate(() => ({
-            wpp: typeof window.WPP !== 'undefined',
-            wppChat: !!(window.WPP && window.WPP.chat),
-            wppChatSend: !!(window.WPP && window.WPP.chat && typeof window.WPP.chat.sendTextMessage === 'function'),
-            store: typeof window.Store !== 'undefined',
-            WWebJS: typeof window.WWebJS !== 'undefined',
-          })),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('diag timeout')), 5000))
-        ]);
-        info.wppInjected = diagResult.wpp;
-        info.wppChatAvail = diagResult.wppChatSend;
-        info.storeAvail = diagResult.store;
-        info.WWebJSAvail = diagResult.WWebJS;
-      } catch(e) {
-        info.diagError = e.message;
-      }
-    }
-    result[sid] = info;
   }
   res.json(result);
 });
 
 app.all('/cleanup', (req, res) => {
   try {
-    cleanAllCaches();
+    cleanLegacyChromiumDirs();
+    cleanOrphanBaileysDirs();
     if (global.gc) global.gc();
-    res.json({ ok: true, message: 'Cachés de Chromium y memoria liberadas exitosamente' });
-  } catch(e) {
+    res.json({ ok: true, message: 'Limpieza completada exitosamente' });
+  } catch (e) {
     res.status(500).json({ ok: false, error: e.message });
   }
 });
 
-// Limpieza periódica de memoria RAM cada 5 minutos
-setInterval(() => {
-  if (global.gc) {
-    try { global.gc(); } catch(e) {}
-  }
-}, 5 * 60 * 1000);
-
-// Limpieza periódica de cachés de disco de Chromium en el volumen de Railway cada 30 minutos
-setInterval(() => {
-  if (!isShuttingDown) {
-    cleanAllCaches();
-  }
-}, 30 * 60 * 1000);
-
 app.post('/session/start', async (req, res) => {
   const { restaurante_id, force_fresh } = req.body;
   if (!restaurante_id) return res.status(400).json({ error: 'Falta restaurante_id' });
-  console.log(`[${restaurante_id}] Petición de inicio de sesión recibida (force_fresh=${force_fresh})`);
+  console.log(`[${restaurante_id}] POST /session/start (force_fresh=${force_fresh})`);
 
-  // Si está marcado como desconectado manualmente, solo permitir inicio si force_fresh=true
-  // (force_fresh solo se envía cuando el usuario presiona el botón "Generar QR")
   if (manuallyDisconnected.has(restaurante_id) && !force_fresh) {
-    console.log(`[${restaurante_id}] Bloqueado — desconectado manualmente, se requiere acción del usuario`);
     return res.status(403).json({ error: 'desconectado_manual' });
   }
 
-  // Si se pide inicio limpio o si ya hay sesión, destruir rastros
-  if (force_fresh || sessions[restaurante_id]) {
-    await clearSessionData(restaurante_id);
+  if (force_fresh) {
+    await clearSessionData(restaurante_id, true);
+    clearManuallyDisconnected(restaurante_id);
+    const baseId = getBaseId(restaurante_id);
+    if (baseId && baseId !== restaurante_id) clearManuallyDisconnected(baseId);
   }
 
-  // Limpiar flag de desconexión manual para este ID y para el ID base (sin nonce),
-  // de lo contrario el heartbeat nunca recuperaría la nueva sesión si cayera.
-  if (force_fresh) {
-    clearManuallyDisconnected(restaurante_id);
-    const baseIdStart = restaurante_id.includes('_')
-      ? restaurante_id.substring(0, restaurante_id.lastIndexOf('_'))
-      : null;
-    if (baseIdStart) clearManuallyDisconnected(baseIdStart);
-  }
-  createSession(restaurante_id);
-  res.json({ status: 'starting', message: 'Iniciando cliente de WhatsApp...' });
+  createSession(restaurante_id).catch(e =>
+    console.error(`[${restaurante_id}] Error iniciando sesión:`, e.message)
+  );
+  res.json({ status: 'starting', message: 'Iniciando cliente de WhatsApp (Baileys)...' });
 });
 
-// Set de IDs desconectados manualmente — el heartbeat no los reconecta
-// Se persiste en disco para sobrevivir reinicios del container (Railway)
-const manuallyDisconnected = new Set();
-
-function markManuallyDisconnected(id) {
-  manuallyDisconnected.add(id);
-  try { fs.writeFileSync(path.join(DATA_DIR, `disconnected_${id}`), '1'); } catch(e) {}
-}
-function clearManuallyDisconnected(id) {
-  manuallyDisconnected.delete(id);
-  try { const f = path.join(DATA_DIR, `disconnected_${id}`); if (fs.existsSync(f)) fs.unlinkSync(f); } catch(e) {}
-}
-
-// Al iniciar: restaurar flags de desconexión manual desde disco
-try {
-  fs.readdirSync(DATA_DIR).filter(f => f.startsWith('disconnected_')).forEach(f => {
-    const id = f.replace('disconnected_', '');
-    manuallyDisconnected.add(id);
-    console.log(`[startup] Restaurando desconexión manual: ${id}`);
-  });
-} catch(e) {}
-
-app.post('/session/:id/disconnect', async (req, res) => {
+async function handleDisconnect(req, res) {
   const id = req.params.id;
-  console.log(`[${id}] Petición de desconexión total recibida`);
+  console.log(`[${id}] Petición de desconexión recibida`);
+  const baseId = getBaseId(id);
 
-  // Derivar el ID base (sin nonce) para limpiar también sesiones residuales
-  // Formato con nonce: "123_abc4" — sin nonce: "123"
-  const baseId = id.includes('_') ? id.substring(0, id.lastIndexOf('_')) : null;
-
-  // 1. Marcar como desconectado manual para TODOS los IDs afectados (persiste en disco)
   markManuallyDisconnected(id);
-  if (baseId) markManuallyDisconnected(baseId);
+  if (baseId && baseId !== id) markManuallyDisconnected(baseId);
 
-  // 2. Parar watchdog de todos los IDs afectados
-  [id, baseId].filter(Boolean).forEach(sid => {
-    if (watchdogTimers[sid]) { clearInterval(watchdogTimers[sid]); delete watchdogTimers[sid]; }
-  });
-
-  // 3. Limpieza profunda del ID solicitado
-  await clearSessionData(id);
-
-  // 4. Si hay un ID base diferente con sesión activa o archivos residuales, limpiar también
+  await clearSessionData(id, true);
   if (baseId && baseId !== id) {
-    console.log(`[${id}] Limpiando también sesión base: ${baseId}`);
-    await clearSessionData(baseId);
-    delete activityStore[baseId];
+    await clearSessionData(baseId, true);
     delete restaurantNames[baseId];
     delete restaurantSlugs[baseId];
     delete restaurantWelcomeMsgs[baseId];
     delete restaurantDeliveryTimes[baseId];
-    delete lastMsgTs[baseId];
   }
 
-  // 5. Limpiar estados en memoria del ID principal
-  delete activityStore[id];
   delete restaurantNames[id];
   delete restaurantSlugs[id];
   delete restaurantWelcomeMsgs[id];
   delete restaurantDeliveryTimes[id];
-  delete lastMsgTs[id];
 
   console.log(`[${id}] ✅ Desconexión y limpieza completada`);
   res.json({ status: 'disconnected' });
+}
+
+app.post('/session/:id/disconnect', handleDisconnect);
+app.post('/session/:id/logout',     handleDisconnect);
+app.post('/session/:id/terminate',  handleDisconnect);
+
+app.get('/session/:id/status', (req, res) => {
+  const id = req.params.id;
+  const s = sessions[id];
+  const qrPath  = path.join(DATA_DIR, `qr_${id}.json`);
+  const sesPath = path.join(DATA_DIR, `session_${id}.json`);
+
+  if (s && s.status === 'connected') {
+    return res.json({ status: 'connected', phone: s.phone || 'N/A' });
+  }
+  if (fs.existsSync(qrPath)) {
+    try {
+      return res.json({ status: 'qr', ...JSON.parse(fs.readFileSync(qrPath, 'utf8')) });
+    } catch (e) {}
+  }
+  if (fs.existsSync(sesPath) && !manuallyDisconnected.has(id)) {
+    try {
+      return res.json(JSON.parse(fs.readFileSync(sesPath, 'utf8')));
+    } catch (e) {}
+  }
+  res.json({ status: s ? 'connecting' : 'disconnected' });
 });
 
 app.get('/session/:id/activity', (req, res) => {
@@ -1050,643 +1014,289 @@ app.get('/session/:id/activity', (req, res) => {
   res.json({ items, serverTime: Date.now() });
 });
 
-app.get('/session/:id/status', (req, res) => {
-  const id = req.params.id;
-  const qrPath = path.join(DATA_DIR, `qr_${id}.json`);
-  const sesPath = path.join(DATA_DIR, `session_${id}.json`);
-
-  if (fs.existsSync(sesPath)) return res.json(JSON.parse(fs.readFileSync(sesPath, 'utf8')));
-  if (fs.existsSync(qrPath)) return res.json({ status: 'qr', ...JSON.parse(fs.readFileSync(qrPath, 'utf8')) });
-  res.json({ status: sessions[id] ? 'connecting' : 'disconnected' });
-});
-
-// Buscar sesión activa por baseId — el PHP siempre envía el UUID base sin nonce
-function findClientByBaseId(baseId) {
-  // Búsqueda directa primero
-  if (sessions[baseId]) return { client: sessions[baseId], sessionId: baseId };
-  // Buscar entre todas las sesiones cuyo ID base coincida
-  for (const [sid, client] of Object.entries(sessions)) {
-    const sBase = sid.includes('_') ? sid.substring(0, sid.lastIndexOf('_')) : sid;
-    if (sBase === baseId && client.info) return { client, sessionId: sid };
-  }
-  return null;
-}
-
-// ── Carga y procesamiento seguro de medios (Base64 o URL remota) ──
-async function loadMediaSafe(source) {
-  if (!source || typeof source !== 'string') return null;
-  const src = source.trim();
-
-  // 1. Data URI Base64 directa (data:image/...;base64,...)
-  if (src.startsWith('data:')) {
-    const match = src.match(/^data:([a-zA-Z0-9\/+.-]+);base64,(.+)$/s);
-    if (match) {
-      const mime = match[1].split(';')[0].trim().toLowerCase();
-      const b64 = match[2].replace(/\s/g, '');
-      const ext = mime.split('/')[1] || 'jpg';
-      return new MessageMedia(mime, b64, `mkt_${Date.now()}.${ext}`);
-    }
-  }
-
-  // 2. Base64 puro sin encabezado data:
-  if (!src.startsWith('http://') && !src.startsWith('https://') && src.length > 200) {
-    return new MessageMedia('image/jpeg', src.replace(/\s/g, ''), `mkt_${Date.now()}.jpg`);
-  }
-
-  // 3. URL remota
-  let url = src;
-  if (url.startsWith('http://cmnexo.com')) {
-    url = url.replace('http://cmnexo.com', 'https://cmnexo.com');
-  }
-
-  try {
-    const resp = await fetch(url, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
-        'Accept': 'image/*,video/*,*/*'
-      },
-      redirect: 'follow',
-      signal: AbortSignal.timeout(20000)
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status} al descargar media (${url})`);
-
-    const arrayBuf = await resp.arrayBuffer();
-    const buffer = Buffer.from(arrayBuf);
-    const b64 = buffer.toString('base64');
-
-    let mime = (resp.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
-    if (!mime || mime === 'application/octet-stream' || !mime.includes('/')) {
-      if (/\.png(\?|$)/i.test(url)) mime = 'image/png';
-      else if (/\.webp(\?|$)/i.test(url)) mime = 'image/webp';
-      else if (/\.gif(\?|$)/i.test(url)) mime = 'image/gif';
-      else if (/\.mp4(\?|$)/i.test(url)) mime = 'video/mp4';
-      else mime = 'image/jpeg';
-    }
-
-    const ext = mime.split('/')[1] || 'jpg';
-    return new MessageMedia(mime, b64, `mkt_${Date.now()}.${ext}`, buffer.length);
-  } catch (fetchErr) {
-    console.warn(`[loadMediaSafe] Fetch nativo falló (${fetchErr.message}), intentando MessageMedia.fromUrl...`);
-    const media = await MessageMedia.fromUrl(url, { unsafeMime: true });
-    if (media && media.mimetype) {
-      media.mimetype = media.mimetype.split(';')[0].trim().toLowerCase();
-    }
-    return media;
-  }
-}
-
-// Enviar mensaje WA a un teléfono desde la tienda
+// ── Enviar notificación desde la tienda o campañas de marketing ──────────────────────────
 // POST /notify { restaurante_id, phone, message, chat_id?, image_url?, image_data? }
 app.post('/notify', async (req, res) => {
   const { restaurante_id, phone, message, chat_id, image_url, image_data } = req.body;
-  if (!restaurante_id || !message || (!phone && !chat_id)) return res.status(400).json({ error: 'Faltan datos' });
+  if (!restaurante_id || !message || (!phone && !chat_id)) {
+    return res.status(400).json({ error: 'Faltan datos' });
+  }
 
-  const found = findClientByBaseId(restaurante_id);
-  if (!found) {
-    console.warn(`[notify] Sesión no encontrada para baseId=${restaurante_id}`);
+  const found = findSessionByBaseId(restaurante_id);
+  if (!found || !found.session.sock || found.session.status !== 'connected') {
+    console.warn(`[notify] Sesión no conectada para baseId=${restaurante_id}`);
     return res.status(404).json({ error: 'Sesión no activa' });
   }
-  const { client, sessionId } = found;
+  const { session, sessionId } = found;
+  const sock = session.sock;
+
   try {
-    // Prioridad: 1) chat_id directo, 2) mapa en memoria, 3) construir @c.us
-    let chatId;
+    let jid;
     if (chat_id) {
-      chatId = chat_id;
+      jid = toBaileysJid(chat_id);
     } else {
       const phoneNorm = normalizePhone(phone);
-      const mappedChatId = chatIdMap[restaurante_id] && chatIdMap[restaurante_id][phoneNorm];
-      chatId = mappedChatId || (phoneNorm + '@c.us');
+      const mapped =
+        (chatIdMap[sessionId] && chatIdMap[sessionId][phoneNorm]) ||
+        (chatIdMap[restaurante_id] && chatIdMap[restaurante_id][phoneNorm]);
+      jid = mapped || `${phoneNorm}@s.whatsapp.net`;
     }
 
+    if (!jid) return res.status(400).json({ error: 'Teléfono o chat_id inválido' });
+
     const hasMedia = !!(image_data || image_url);
-    console.log(`[${sessionId}] Enviando notificación → chatId=${chatId}${hasMedia ? ' (con imagen/media)' : ''}`);
+    console.log(`[${sessionId}] Enviando notificación → ${jid}${hasMedia ? ' (con media)' : ''}`);
 
     if (hasMedia) {
       let media = null;
       try {
-        media = await loadMediaSafe(image_data || image_url);
+        media = await loadMediaBuffer(image_data || image_url);
       } catch (loadErr) {
-        console.warn(`[${sessionId}] Falló carga de medio (${loadErr.message})`);
+        console.warn(`[${sessionId}] Falló carga de media (${loadErr.message})`);
         if (image_data && image_url) {
-          try { media = await loadMediaSafe(image_url); } catch (e2) {}
+          try { media = await loadMediaBuffer(image_url); } catch (e2) {}
         }
       }
 
       if (media) {
         try {
-          await client.sendMessage(chatId, media, { caption: message });
-          logActivity(sessionId, { type: 'out', text: `Notif → ${chatId}: 🖼️ ${message.substring(0, 30)}` });
+          const payload = media.isVideo
+            ? { video: media.buffer, caption: message, mimetype: media.mimetype }
+            : { image: media.buffer, caption: message, mimetype: media.mimetype };
+          await sock.sendMessage(jid, payload);
+          logActivity(sessionId, { type: 'out', text: `Notif → ${jid.split('@')[0]}: 🖼️ ${message.substring(0, 30)}` });
           return res.json({ ok: true, media: true });
-        } catch (sendMediaErr) {
-          console.error(`[${sessionId}] Falló client.sendMessage con media (${sendMediaErr.message}), enviando solo texto...`);
+        } catch (mediaErr) {
+          console.error(`[${sessionId}] Falló envío con media (${mediaErr.message}), enviando solo texto...`);
         }
       }
     }
 
-    // Envío solo texto (si no había media o falló el envío con media)
-    let enviado = false;
-
-    // Método 1: WPP directo con timeout
-    if (client.pupPage) {
-      try {
-        await injectWPP(client.pupPage);
-        const wppOk = await Promise.race([
-          client.pupPage.evaluate(async (to, txt) => {
-            if (window.WPP && window.WPP.chat && typeof window.WPP.chat.sendTextMessage === 'function') {
-              await window.WPP.chat.sendTextMessage(to, txt);
-              return true;
-            }
-            return false;
-          }, chatId, message),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('WPP timeout 15s')), 15000))
-        ]);
-        if (wppOk) enviado = true;
-      } catch(e) {
-        console.warn(`[${sessionId}] notify: WPP falló (${e.message})`);
-      }
-    }
-
-    // Método 2: client.sendMessage con timeout
-    if (!enviado) {
-      await Promise.race([
-        client.sendMessage(chatId, message),
-        new Promise((_, rej) => setTimeout(() => rej(new Error('sendMessage timeout 20s')), 20000))
-      ]);
-      enviado = true;
-    }
-
-    logActivity(sessionId, { type: 'out', text: `Notif → ${chatId}: ${message.substring(0, 40)}` });
+    await sock.sendMessage(jid, { text: message });
+    logActivity(sessionId, { type: 'out', text: `Notif → ${jid.split('@')[0]}: ${message.substring(0, 40)}` });
     res.json({ ok: true });
-  } catch(e) {
-    console.error(`[${sessionId}] Error enviando notificación a ${phone}:`, e.message);
+  } catch (e) {
+    console.error(`[${sessionId}] Error enviando notificación a ${phone || chat_id}:`, e.message);
     res.status(500).json({ error: e.message });
   }
 });
 
-// Sincronización inmediata de datos del restaurante (horarios, mensajes, etc.)
-// POST /sync { restaurante_id }  — llamado por actualizar.php tras guardar
+// ── Sincronización inmediata desde panel admin ───────────────────────────────────────────
 app.post('/sync', (req, res) => {
   const { restaurante_id } = req.body;
   if (!restaurante_id) return res.status(400).json({ error: 'Falta restaurante_id' });
 
-  const found = findClientByBaseId(restaurante_id);
+  const found = findSessionByBaseId(restaurante_id);
   if (!found) return res.status(404).json({ error: 'Sesión no activa' });
 
   const { sessionId } = found;
-  const baseId = sessionId.includes('_')
-    ? sessionId.substring(0, sessionId.lastIndexOf('_'))
-    : sessionId;
-
-  syncRestaurantData(sessionId, baseId);
-  console.log(`[${sessionId}] 🔄 Sincronización forzada desde panel de admin`);
+  syncRestaurantData(sessionId, getBaseId(sessionId));
+  console.log(`[${sessionId}] 🔄 Sincronización forzada desde panel admin`);
   res.json({ ok: true });
 });
 
-// ====== ENDPOINTS INBOX CHAT REAL ======
-app.get('/session/:id/chats', async (req, res) => {
+// ── Inbox Chat Real ──────────────────────────────────────────────────────────────────────
+app.get('/session/:id/chats', (req, res) => {
   const id = req.params.id;
-  const client = sessions[id];
-  if (!client || !client.info) return res.status(400).json({ error: 'Session not ready' });
-  try {
-    const chats = await client.getChats();
-    const mapped = chats.filter(c => !c.id._serialized.endsWith('@g.us')).slice(0, 25).map(c => ({
-      id: c.id._serialized,
-      name: c.name || c.id.user,
-      unread: c.unreadCount,
-      timestamp: c.timestamp,
-      isGroup: c.isGroup
-    }));
-    res.json({ chats: mapped });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
+  const s = sessions[id];
+  if (!s || s.status !== 'connected') return res.status(400).json({ error: 'Session not ready' });
+
+  ensureStores(id);
+  const chats = Array.from(chatStore[id].values())
+    .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0))
+    .slice(0, 30);
+  res.json({ chats });
 });
 
-app.get('/session/:id/chat/:chatId/messages', async (req, res) => {
+app.get('/session/:id/chat/:chatId/messages', (req, res) => {
   const { id, chatId } = req.params;
-  const client = sessions[id];
-  if (!client || !client.info) return res.status(400).json({ error: 'Session not ready' });
-  try {
-    const chat = await client.getChatById(chatId);
-    const msgs = await chat.fetchMessages({limit: 40});
-    const mapped = msgs.map(m => ({
-      id: m.id._serialized,
-      body: m.body || m._data?.body || m._data?.caption || 'Adjunto/Audio',
-      fromMe: m.fromMe,
-      timestamp: m.timestamp,
-      type: m.type
-    }));
-    res.json({ messages: mapped, chatName: chat.name || chat.id.user });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
+  const s = sessions[id];
+  if (!s || s.status !== 'connected') return res.status(400).json({ error: 'Session not ready' });
+
+  ensureStores(id);
+  const jid = toBaileysJid(chatId);
+  const messages = msgStore[id].get(jid) || msgStore[id].get(chatId) || [];
+  const chatInfo = chatStore[id].get(jid) || chatStore[id].get(chatId);
+  res.json({ messages, chatName: chatInfo?.name || jid.split('@')[0] });
 });
 
 app.post('/session/:id/chat/:chatId/send', async (req, res) => {
   const { id, chatId } = req.params;
   const { message } = req.body;
-  const client = sessions[id];
-  if (!client || !client.info) return res.status(400).json({ error: 'Session not ready' });
+  const s = sessions[id];
+  if (!s || s.status !== 'connected' || !s.sock) return res.status(400).json({ error: 'Session not ready' });
   if (!message) return res.status(400).json({ error: 'Missing message' });
+
   try {
-    const sent = await client.sendMessage(chatId, message);
+    const jid = toBaileysJid(chatId);
+    const sent = await s.sock.sendMessage(jid, { text: message });
+    const msgId = sent?.key?.id || String(Date.now());
+    recordMessage(id, jid, {
+      id: msgId,
+      body: message,
+      fromMe: true,
+      timestamp: Math.floor(Date.now() / 1000),
+      type: 'chat'
+    });
     logActivity(id, { type: 'out', text: `Tú: ${message.substring(0, 40)}` });
-    res.json({ success: true, messageId: sent.id._serialized });
+    res.json({ success: true, messageId: msgId });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
 });
-// ── Inyección de WPPConnect (WA-JS) para soporte de estados en WhatsApp Web ──
-const WPP_LOCAL_FILE = path.join(__dirname, 'wppconnect-wa.js');
-let _wppBundle = null;
 
-async function injectWPP(pupPage) {
-  if (!pupPage) return false;
-  const ready = await pupPage.evaluate(() => {
-    return typeof window.WPP !== 'undefined' && typeof window.WPP.status !== 'undefined';
-  }).catch(() => false);
-  if (ready) return true;
-
-  if (!_wppBundle) {
-    if (fs.existsSync(WPP_LOCAL_FILE)) {
-      _wppBundle = fs.readFileSync(WPP_LOCAL_FILE, 'utf8');
-    } else {
-      try {
-        const npmPath = require.resolve('@wppconnect/wa-js/dist/wppconnect-wa.js');
-        if (fs.existsSync(npmPath)) _wppBundle = fs.readFileSync(npmPath, 'utf8');
-      } catch (e) {}
-    }
-    if (!_wppBundle) {
-      console.log('[/status] Descargando wa-js bundle de respaldo...');
-      const r = await fetch('https://cdn.jsdelivr.net/npm/@wppconnect/wa-js@latest/dist/wppconnect-wa.js');
-      if (!r.ok) throw new Error('No se pudo descargar wa-js: ' + r.statusText);
-      _wppBundle = await r.text();
-    }
-  }
-
-  await pupPage.addScriptTag({ content: _wppBundle });
-
-  // Esperar a que WPP y su módulo de status estén inicializados (máximo 8s)
-  await pupPage.waitForFunction(() => {
-    return typeof window.WPP !== 'undefined' && typeof window.WPP.status !== 'undefined';
-  }, { timeout: 8000 }).catch(() => {
-    console.warn('[/status] WPP.status tardó más de 8s en inicializar');
-  });
-
-  return true;
-}
-
-// ── Parche para publicación de estados con media en versiones recientes de WhatsApp Web ──
-async function applyStatusPatch(pupPage) {
-  if (!pupPage) return;
-  await pupPage.evaluate(() => {
-    try {
-      // 1. Shim para canCheckStatusRankingPosterGating (removido por Meta/WhatsApp Web)
-      const gating = window.require && window.require('WAWebStatusGatingUtils');
-      if (gating && typeof gating.canCheckStatusRankingPosterGating !== 'function') {
-        gating.canCheckStatusRankingPosterGating = () => false;
-      }
-    } catch (e) {}
-
-    try {
-      // 2. Adaptador para sendStatusMediaMsgAction en WAWebSendStatusMsgAction
-      // WhatsApp Web modernizó la firma a { mediaMsgData, beforeSend, funnelContext }
-      const statusAction = window.require && window.require('WAWebSendStatusMsgAction');
-      if (statusAction && statusAction.sendStatusMediaMsgAction && !statusAction._cmnexoPatched) {
-        const origMedia = statusAction.sendStatusMediaMsgAction;
-        statusAction.sendStatusMediaMsgAction = async function(...args) {
-          if (args.length >= 1 && (!args[0] || !args[0].mediaMsgData)) {
-            const msg = args[0];
-            let meUser = null;
-            try {
-              const userPrefs = window.require('WAWebUserPrefsMeUser');
-              meUser = (userPrefs.getMaybeMePnUser && userPrefs.getMaybeMePnUser()) ||
-                       (userPrefs.getMeUser && userPrefs.getMeUser());
-            } catch (err) {}
-            let statusWid = 'status@broadcast';
-            try {
-              const widFactory = window.require('WAWebWidFactory');
-              if (widFactory?.createWid) statusWid = widFactory.createWid('status@broadcast');
-            } catch (err) {}
-
-            const rawData = msg?.attributes || (typeof msg?.toJSON === 'function' ? msg.toJSON() : msg) || {};
-            const mediaMsgData = {
-              ...rawData,
-              from: meUser,
-              to: statusWid,
-              author: meUser,
-            };
-            return await origMedia.call(this, {
-              mediaMsgData,
-              beforeSend: async () => {},
-              funnelContext: undefined,
-            });
-          }
-          return await origMedia.apply(this, args);
-        };
-        statusAction._cmnexoPatched = true;
-      }
-    } catch (e) {}
-
-    try {
-      // 3. Parchear directamente window.WWebJS.sendMessage para status (PR #201816)
-      if (window.WWebJS && window.WWebJS.sendMessage && !window.WWebJS._cmnexoStatusPatched) {
-        const origSend = window.WWebJS.sendMessage;
-        window.WWebJS.sendMessage = async function(chat, content, options = {}) {
-          let isStatus = false;
-          try {
-            const chatGetters = window.require('WAWebChatGetters');
-            isStatus = chatGetters?.getIsBroadcast ? chatGetters.getIsBroadcast(chat) : (chat?.id?._serialized === 'status@broadcast');
-          } catch (e) {
-            isStatus = (chat?.id?._serialized === 'status@broadcast');
-          }
-
-          if (isStatus && options.media) {
-            const userPrefs = window.require('WAWebUserPrefsMeUser');
-            const lidUser = userPrefs.getMaybeMeLidUser ? userPrefs.getMaybeMeLidUser() : null;
-            const meUser = userPrefs.getMaybeMePnUser ? userPrefs.getMaybeMePnUser() : null;
-            const from = (chat.id && chat.id.isLid && chat.id.isLid()) ? lidUser : meUser;
-
-            const mediaOptions = await window.WWebJS.processMediaData(options.media, {
-              sendToStatus: true,
-            });
-            mediaOptions.caption = options.caption;
-
-            const newId = await window.require('WAWebMsgKey').newId();
-            const newMsgKey = new (window.require('WAWebMsgKey'))({
-              from: from,
-              to: chat.id,
-              id: newId,
-              selfDir: 'out',
-            });
-
-            const message = {
-              ...options,
-              id: newMsgKey,
-              ack: 0,
-              body: mediaOptions.preview,
-              from: from,
-              to: chat.id,
-              local: true,
-              self: 'out',
-              t: Math.floor(Date.now() / 1000),
-              isNewMsg: true,
-              type: 'chat',
-              ...mediaOptions,
-              ...(mediaOptions.toJSON ? mediaOptions.toJSON() : {}),
-            };
-            if (message.__x_id) delete message.__x_id;
-
-            const mediaMsgData = {
-              ...message,
-              from: from,
-              to: chat.id,
-              author: from,
-            };
-
-            await window.require('WAWebSendStatusMsgAction').sendStatusMediaMsgAction({
-              mediaMsgData,
-              beforeSend: async () => {},
-              funnelContext: undefined,
-            });
-
-            return new (window.require('WAWebCollections').Msg.modelClass)(mediaMsgData);
-          }
-          return await origSend.apply(this, arguments);
-        };
-        window.WWebJS._cmnexoStatusPatched = true;
-      }
-    } catch (e) {}
-  }).catch(e => console.warn('[/status] Error en applyStatusPatch:', e.message));
-}
-
-// ── Publicar estado de WhatsApp ──────────────────────────────
+// ── Publicar Estado de WhatsApp (status@broadcast) ───────────────────────────────────────
 // POST /status { restaurante_id, image_url, caption?, image_data? }
 app.post('/status', async (req, res) => {
   const { restaurante_id, image_url, caption, image_data } = req.body;
   const mediaSource = image_data || image_url;
   if (!restaurante_id || !mediaSource) return res.status(400).json({ error: 'Faltan datos' });
 
-  const found = findClientByBaseId(restaurante_id);
-  if (!found || !found.client || !found.client.info) {
+  const found = findSessionByBaseId(restaurante_id);
+  if (!found || !found.session.sock || found.session.status !== 'connected') {
     return res.status(400).json({ error: 'Sin sesión activa. Conecta WhatsApp primero en Ajustes.' });
   }
-  const { client, sessionId } = found;
+  const { session, sessionId } = found;
+  const sock = session.sock;
 
   try {
-    const media = await loadMediaSafe(mediaSource);
+    const media = await loadMediaBuffer(mediaSource);
     if (!media) throw new Error('No se pudo procesar la imagen/video');
 
-    let published = false;
-    let lastErr   = '';
-
-    // Aplicar parche para compatibilidad con WhatsApp Web LID
-    if (client.pupPage) {
-      await applyStatusPatch(client.pupPage);
+    // Construir statusJidList: nuestro propio JID + contactos conocidos
+    const ownJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : null;
+    const jidSet = new Set();
+    if (ownJid) jidSet.add(ownJid);
+    if (contactJids[sessionId]) {
+      for (const j of contactJids[sessionId]) jidSet.add(j);
     }
+    const statusJidList = Array.from(jidSet);
 
-    // Método 1: WPPConnect (si el módulo status está disponible y listo)
-    if (client.pupPage) {
-      try {
-        await injectWPP(client.pupPage);
-        const isVideo = (media.mimetype && media.mimetype.startsWith('video')) || false;
-        const dataUri = `data:${media.mimetype};base64,${media.data}`;
+    const content = media.isVideo
+      ? { video: media.buffer, caption: caption || '', mimetype: media.mimetype }
+      : { image: media.buffer, caption: caption || '', mimetype: media.mimetype };
 
-        const statusRes = await client.pupPage.evaluate(async (dataUrl, cap, isVid) => {
-          if (!window.WPP || !window.WPP.status || typeof window.WPP.status.sendImageStatus !== 'function') {
-            throw new Error('WPP.status no disponible');
-          }
-          if (isVid) {
-            return await window.WPP.status.sendVideoStatus(dataUrl, { caption: cap || '' });
-          } else {
-            return await window.WPP.status.sendImageStatus(dataUrl, { caption: cap || '' });
-          }
-        }, dataUri, caption || '', isVideo);
+    await sock.sendMessage('status@broadcast', content, {
+      backgroundColor: '#000000',
+      statusJidList
+    });
 
-        console.log(`[/status] ✅ Estado publicado exitosamente vía WPP rest=${restaurante_id}:`, statusRes?.id || 'OK');
-        published = true;
-      } catch (wppErr) {
-        lastErr = wppErr.message;
-        console.warn(`[/status] WPP status omitido (${wppErr.message}), usando fallback nativo con patch...`);
-      }
-    }
-
-    // Método 2 (fallback nativo de whatsapp-web.js con PR #201816 patch):
-    if (!published) {
-      try {
-        if (client.pupPage) {
-          await applyStatusPatch(client.pupPage);
-        }
-        await client.sendMessage('status@broadcast', media, { caption: caption || '' });
-        published = true;
-        console.log(`[/status] ✅ Publicado vía status@broadcast rest=${restaurante_id}`);
-      } catch (e1) {
-        lastErr = lastErr ? `${lastErr} | ${e1.message}` : e1.message;
-        console.warn(`[/status] status@broadcast falló: ${e1.message}`);
-      }
-    }
-
-    if (!published) {
-      console.warn(`[/status] Falló publicación de estado para rest=${restaurante_id}: ${lastErr}`);
-      return res.status(502).json({ error: 'No se pudo publicar en el estado de WhatsApp (' + (lastErr || 'error de cliente') + ').', wa_published: false });
-    }
+    console.log(`[/status] ✅ Estado publicado vía Baileys rest=${restaurante_id} (destinatarios=${statusJidList.length})`);
     res.json({ success: true, wa_published: true });
   } catch (e) {
-    console.error(`[/status] Error general:`, e.message);
-    res.status(500).json({ error: e.message, wa_published: false });
+    console.error(`[/status] Error publicando estado:`, e.message);
+    res.status(502).json({ error: 'No se pudo publicar en el estado de WhatsApp (' + e.message + ').', wa_published: false });
   }
 });
-// ── Restauración inteligente de todas las sesiones guardadas ─────────────────────────
+
+// ── Restauración automática de sesiones guardadas al iniciar ─────────────────────────────
 async function restoreAllSavedSessions() {
   if (isShuttingDown) return;
-  console.log('[restore] 🔍 Verificando y restaurando sesiones guardadas en disco...');
-  cleanAllCaches(); // Limpiar cachés de Chromium para liberar espacio en el volumen de Railway
+  console.log('[restore] 🔍 Verificando sesiones guardadas en disco...');
+  cleanLegacyChromiumDirs();
 
   const candidates = new Set();
-
   try {
     const entries = fs.readdirSync(DATA_DIR);
-    // Solo restaurar sesiones que realmente tenían un archivo session_*.json con estado connected
-    entries.filter(f => f.startsWith('session_') && f.endsWith('.json')).forEach(f => {
-      try {
-        const full = path.join(DATA_DIR, f);
-        const data = JSON.parse(fs.readFileSync(full, 'utf8'));
-        if (data && (data.status === 'connected' || data.phone)) {
+    for (const f of entries) {
+      if (f.startsWith('session_') && f.endsWith('.json')) {
+        try {
+          const data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), 'utf8'));
           const id = f.replace('session_', '').replace('.json', '');
-          candidates.add(id);
-        }
-      } catch(e) {}
-    });
-  } catch(e) {
+          const authDir = path.join(BAILEYS_DIR, id);
+          if (data && (data.status === 'connected' || data.phone) && fs.existsSync(path.join(authDir, 'creds.json'))) {
+            candidates.add(id);
+          }
+        } catch (e) {}
+      }
+    }
+  } catch (e) {
     console.warn('[restore] Error leyendo DATA_DIR:', e.message);
     return;
   }
 
-  const candidateList = Array.from(candidates);
-  for (const id of candidateList) {
+  for (const id of candidates) {
     if (isShuttingDown) break;
-
-    // Saltar si está desconectado manualmente
-    if (manuallyDisconnected.has(id)) {
-      console.log(`[restore] Saltando ${id} — marcado como desconectado manualmente`);
+    if (manuallyDisconnected.has(id) || manuallyDisconnected.has(getBaseId(id))) {
+      console.log(`[restore] Saltando ${id} — desconectado manualmente`);
       continue;
     }
-    const baseId = id.includes('_') ? id.substring(0, id.lastIndexOf('_')) : null;
-    if (baseId && manuallyDisconnected.has(baseId)) {
-      console.log(`[restore] Saltando ${id} — ID base ${baseId} desconectado manualmente`);
-      continue;
-    }
+    if (sessions[id]?.status === 'connected' || startingSessions.has(id)) continue;
 
-    // Verificar si la carpeta tiene marcador de invalidación
-    const authDir = path.join(DATA_DIR, `session-${id}`);
-    if (fs.existsSync(path.join(authDir, '.invalidated'))) {
-      console.log(`[restore] Saltando ${id} — carpeta marcada como inválida`);
-      continue;
-    }
-
-    // Si ya existe sesión conectada en memoria, nada que hacer
-    if (sessions[id]) {
-      const cur = sessions[id];
-      if (cur.info && cur.info.wid) continue;
-    }
-
-    console.log(`[restore] 🚀 Restaurando sesión de WhatsApp para restaurante: ${id}`);
-    try {
-      createSession(id);
-    } catch(err) {
-      console.error(`[restore] Error al iniciar sesión ${id}:`, err.message);
-    }
-
-    // Pausa escalonada de 6s entre inicios para no saturar memoria/CPU en Railway
-    await new Promise(r => setTimeout(r, 6000));
+    console.log(`[restore] 🚀 Restaurando sesión Baileys: ${id}`);
+    createSession(id).catch(e => console.error(`[restore] Error restaurando ${id}:`, e.message));
+    await new Promise(r => setTimeout(r, 1500));
   }
 }
 
-// ========================================
+// ── Arranque del servidor Express ────────────────────────────────────────────────────────
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`\n🚀 Servidor Express vivo en puerto ${PORT}`);
+  console.log(`\n🚀 Servidor Express (Baileys v7) vivo en puerto ${PORT}`);
   console.log(`📂 Directorio de sesiones (DATA_DIR): ${DATA_DIR}`);
   console.log(`📡 Esperando peticiones API...\n`);
 
-  // INMEDIATO: Restaurar todas las sesiones guardadas tan pronto arranca el servidor tras actualización
   setTimeout(() => {
     restoreAllSavedSessions().catch(e => console.error('[startup] Error restaurando sesiones:', e.message));
-  }, 1500);
+  }, 1000);
 });
 
-// ── Heartbeat periódico: cada 2 minutos verifica y restaura sesiones caídas ─────────────
+// Verificación periódica cada 3 minutos por si alguna sesión cayó silenciosamente
 setInterval(() => {
   if (!isShuttingDown) {
-    restoreAllSavedSessions().catch(e => console.warn('[heartbeat] Error en verificación:', e.message));
+    restoreAllSavedSessions().catch(e => console.warn('[heartbeat] Error:', e.message));
   }
-}, 2 * 60 * 1000);
+}, 3 * 60 * 1000);
 
-// ── Cierre limpio (Graceful Shutdown) para preservar sesiones en despliegues de Railway ───
+// GC suave cada 10 minutos
+setInterval(() => {
+  if (global.gc) { try { global.gc(); } catch (e) {} }
+}, 10 * 60 * 1000);
+
+// ── Graceful Shutdown para despliegues de Railway ────────────────────────────────────────
 async function gracefulShutdown(signal) {
   if (isShuttingDown) return;
   isShuttingDown = true;
-  console.log(`\n🛑 Señal ${signal} recibida (actualización / reinicio en curso).`);
-  console.log(`💾 Cerrando navegadores Chromium limpiamente para no corromper la autenticación de WhatsApp...`);
+  console.log(`\n🛑 Señal ${signal} recibida — cerrando sockets limpiamente y preservando sesiones...`);
 
-  // 1. Guardar estado de todas las sesiones activas en session_*.json
-  for (const [id, client] of Object.entries(sessions)) {
+  for (const [id, s] of Object.entries(sessions)) {
     try {
-      if (client.info && client.info.wid) {
-        const sesPath = path.join(DATA_DIR, `session_${id}.json`);
-        const phone = client.info.wid.user || 'N/A';
-        fs.writeFileSync(sesPath, JSON.stringify({ status: 'connected', phone, timestamp: Date.now() }));
+      if (s.reconnectTimer) clearTimeout(s.reconnectTimer);
+      if (s.syncTimer) clearInterval(s.syncTimer);
+      if (s.status === 'connected' && s.phone) {
+        fs.writeFileSync(
+          path.join(DATA_DIR, `session_${id}.json`),
+          JSON.stringify({ status: 'connected', phone: s.phone, timestamp: Date.now() })
+        );
       }
-    } catch(e) {}
+      if (s.sock) s.sock.end(new Error('Graceful shutdown'));
+    } catch (e) {}
   }
 
-  // 2. Cerrar navegadores Puppeteer ordenadamente (flush buffers a disco)
-  const closeTasks = Object.entries(sessions).map(async ([id, client]) => {
-    try {
-      if (client.pupBrowser) {
-        await client.pupBrowser.close();
-      } else if (client.destroy) {
-        await client.destroy();
-      }
-    } catch(e) {
-      console.warn(`[${id}] Error cerrando navegador:`, e.message);
-    }
-  });
-
-  await Promise.race([
-    Promise.allSettled(closeTasks),
-    new Promise(r => setTimeout(r, 6000))
-  ]);
-
-  console.log(`✅ Sesiones de WhatsApp preservadas exitosamente en disco. Proceso finalizado.`);
-  process.exit(0);
+  setTimeout(() => {
+    console.log('✅ Sesiones preservadas. Proceso finalizado.');
+    process.exit(0);
+  }, 1500);
 }
 
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGINT',  () => gracefulShutdown('SIGINT'));
 
-// ── Self-ping keepalive: evita que Railway duerma el contenedor (cold start) ───────────
-// Hace una petición HTTP al propio servidor cada 10 minutos para mantenerlo activo.
-// Sin esto, Railway detiene el proceso tras ~10 min de inactividad y el primer mensaje
-// de WhatsApp puede tardar 30-90 segundos en responderse.
+// ── Self-ping keepalive (evita cold starts en Railway) ───────────────────────────────────
 const SELF_URL = process.env.RAILWAY_PUBLIC_DOMAIN
   ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}/health`
   : (process.env.RAILWAY_STATIC_URL
     ? `https://${process.env.RAILWAY_STATIC_URL}/health`
-    : `https://cmnexo-bridge-production-4297.up.railway.app/health`);
+    : null);
 
-setInterval(() => {
-  fetch(SELF_URL)
-    .then(r => console.log(`[keepalive] ping OK — ${new Date().toLocaleTimeString('es-CO')}`))
-    .catch(e => console.warn(`[keepalive] ping falló: ${e.message}`));
-}, 10 * 60 * 1000); // cada 10 minutos
+if (SELF_URL) {
+  setInterval(() => {
+    fetch(SELF_URL)
+      .then(() => console.log(`[keepalive] ping OK — ${new Date().toLocaleTimeString('es-CO')}`))
+      .catch(e => console.warn(`[keepalive] ping falló: ${e.message}`));
+  }, 10 * 60 * 1000);
+}
 
-// ── Funciones de ayuda para validación de horario ───────────────────────────────────────
-
-/**
- * Devuelve la próxima hora de apertura del restaurante (para reemplazar {hora_apertura}).
- * Si el restaurante abre más tarde hoy, devuelve "HH:MM". Si no abre hoy, indica el día.
- */
-/** Convierte "HH:MM" (24h) a "H:MMam/pm" → ej: "11:00" → "11:00am", "13:30" → "1:30pm" */
+// ── Funciones de ayuda para validación de horario (America/Bogota) ───────────────────────
 function to12h(time24) {
   const [h, m] = time24.split(':').map(Number);
   const suffix = h < 12 ? 'am' : 'pm';
@@ -1710,21 +1320,16 @@ function getNextOpeningTime(restauranteId) {
   const todayIdx = dayMap[dayStr];
   const currentMins = hour * 60 + minute;
 
-  // Verificar si todavía abre hoy (la hora de apertura aún no ha pasado)
   const todaySched = sched[todayIdx];
   if (todaySched && todaySched.open) {
     const [startH, startM] = todaySched.from.split(':').map(Number);
     if (startH * 60 + startM > currentMins) return to12h(todaySched.from);
   }
 
-  // Buscar el siguiente día que abra (hasta 7 días)
   for (let i = 1; i <= 7; i++) {
     const nextIdx = (todayIdx + i) % 7;
     const nextSched = sched[nextIdx];
     if (nextSched && nextSched.open) {
-      // Retorna hora en formato 12h + referencia de día, encaja después de "a las"
-      // Ej: "11:00am de mañana"  →  "Abrimos a las 11:00am de mañana"
-      //     "11:00am del Martes" →  "Abrimos a las 11:00am del Martes"
       const dayLabel = i === 1 ? 'de mañana' : `del ${dayNames[nextIdx]}`;
       return `${to12h(nextSched.from)} ${dayLabel}`;
     }
@@ -1732,37 +1337,26 @@ function getNextOpeningTime(restauranteId) {
   return null;
 }
 
-/**
- * Verifica si el restaurante está abierto según su configuración y la hora actual (Bogotá)
- */
 function isStoreOpen(restauranteId) {
   const sched = restaurantSchedules[restauranteId];
-  if (!sched || !Array.isArray(sched) || sched.length !== 7) return true; // Si no hay horario, asumimos abierto
+  if (!sched || !Array.isArray(sched) || sched.length !== 7) return true;
 
-  // Obtener hora actual en Bogotá (GMT-5)
-  // Usamos Intl para asegurar que siempre sea la hora de Colombia independientemente del servidor
   const now = new Date();
   const options = { timeZone: 'America/Bogota', hour: '2-digit', minute: '2-digit', weekday: 'long', hour12: false };
-  const formatter = new Intl.DateTimeFormat('en-US', options);
-  const parts = formatter.formatToParts(now);
-  
+  const parts = new Intl.DateTimeFormat('en-US', options).formatToParts(now);
+
   const hour   = parseInt(parts.find(p => p.type === 'hour').value);
   const minute = parseInt(parts.find(p => p.type === 'minute').value);
-  const dayStr = parts.find(p => p.type === 'weekday').value; // "Monday", "Tuesday", etc.
-
-  // Mapa de días (0=Lunes, 6=Domingo en el frontend)
+  const dayStr = parts.find(p => p.type === 'weekday').value;
   const dayMap = { 'Monday': 0, 'Tuesday': 1, 'Wednesday': 2, 'Thursday': 3, 'Friday': 4, 'Saturday': 5, 'Sunday': 6 };
   const dayIdx = dayMap[dayStr];
-  
+
   const todaySched = sched[dayIdx];
   if (!todaySched || !todaySched.open) return false;
 
   const currentTime = hour * 60 + minute;
   const [startH, startM] = todaySched.from.split(':').map(Number);
   const [endH, endM]     = todaySched.to.split(':').map(Number);
-  
-  const startTime = startH * 60 + startM;
-  const endTime   = endH   * 60 + endM;
 
-  return currentTime >= startTime && currentTime <= endTime;
+  return currentTime >= (startH * 60 + startM) && currentTime <= (endH * 60 + endM);
 }
